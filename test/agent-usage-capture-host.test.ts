@@ -385,3 +385,65 @@ it("forwards Provider traffic without recording captures for a Run started while
   expect(host.attribution.rankings({}, "mcp_tool")).toEqual([]);
   expect(host.store.summary().usage.totalTokens).toBeNull();
 });
+
+it("does not attribute a late HTTP error from an ended Run to the next Run on the same Session", async () => {
+  const { db, seed } = createTestDatabase(); cleanup.push(() => db.close());
+  const session = seed.session();
+  seed.run(session.id, "running");
+  const run1 = 1;
+  const host = new HostUsageCollector(db, {}, undefined, fixtureTokenizers());
+  let releaseDelayed!: () => void;
+  const delayedGate = new Promise<void>((resolve) => { releaseDelayed = resolve; });
+  let admittedDelayed!: () => void;
+  const delayedAdmitted = new Promise<void>((resolve) => { admittedDelayed = resolve; });
+  let requestCount = 0;
+  const upstream = createServer((req, res) => {
+    requestCount++;
+    req.resume();
+    req.on("end", () => {
+      if (requestCount === 1) {
+        admittedDelayed();
+        void delayedGate.then(() => { res.writeHead(503).end("upstream_unavailable"); });
+      } else {
+        res.writeHead(200, { "content-type": "application/json" }).end('{"id":"ok-run-2"}');
+      }
+    });
+  });
+  await new Promise<void>((resolve, reject) => { upstream.once("error", reject); upstream.listen(0, "127.0.0.1", resolve); });
+  cleanup.push(() => new Promise<void>((resolve) => { upstream.closeAllConnections(); upstream.close(() => resolve()); }));
+  const capture = new HostUsageCapture(
+    host,
+    { codex: { baseUrl: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/v1`, protocol: "responses", apiKeyEnv: "CAPTURE_KEY" } },
+    new Map([["codex", "secret-sentinel"]])
+  );
+  cleanup.push(() => capture.close());
+  const route = (await capture.prepare({ sessionId: session.id, provider: "codex", providerSessionId: null, workspacePath: "/workspace", mcpServers: [] }))!;
+
+  // Run 1 starts and sends an upstream request that stalls.
+  capture.startRun(session.id, run1);
+  const delayedResponse = fetch(route.baseUrl + "/responses", { method: "POST", body: "{}" });
+  await delayedAdmitted;
+
+  // Run 1 ends and Run 2 begins before Run 1's 503 response arrives.
+  capture.endRun(session.id, run1);
+  db.prepare("UPDATE runs SET status = 'cancelled' WHERE id = ?").run(run1);
+  seed.run(session.id, "running");
+  const run2 = 2;
+  capture.startRun(session.id, run2);
+  releaseDelayed();
+  expect((await delayedResponse).status).toBe(503);
+  await capture.drain();
+
+  // Run 2 must NOT inherit Run 1's late 503 status.
+  expect(capture.consumeRunHttpStatus(run2)).toBeUndefined();
+  expect(capture.consumeRunHttpStatus(run1)).toBeUndefined();
+
+  // An active request belonging to Run 2 still records its own status even with usage analysis disabled.
+  db.prepare("UPDATE system_settings SET usage_analysis_enabled = 0").run();
+  db.prepare("UPDATE runs SET usage_analysis_enabled = 0 WHERE id = ?").run(run2);
+  const okResponse = await fetch(route.baseUrl + "/responses", { method: "POST", body: "{}" });
+  expect(okResponse.status).toBe(200);
+  await capture.drain();
+  expect(capture.consumeRunHttpStatus(run2)).toBe(200);
+  expect(db.prepare("SELECT COUNT(*) AS total FROM agent_usage_captures WHERE execution_id = ?").get(String(run2))).toEqual({ total: 0 });
+});

@@ -164,7 +164,7 @@ An active run keeps the model and concurrency slot resolved at startup and ignor
 2. The server performs endpoint-scoped idempotency checks.
 3. An existing conversation reuses its session; the first request creates one.
 4. The task queues and returns its ID. The integration scheduler creates a run afterward.
-5. Run events are projected into public integration events. Raw tool arguments and provider-private fields stay internal.
+5. Run events are projected into public integration events. Raw tool arguments and provider-private fields stay internal. When a failure has a structured public cause (such as `agent_disabled`, `mcp_preflight_failed`, `run_timed_out`, `server_restarted`, or upstream HTTP status-derived `upstream_payment_required`, `upstream_rate_limited`, and `upstream_gateway_error`), `task.failed` webhook payloads include an optional `notice: { code, message }` in addition to emitting `message.system.notice`, so subscribers can classify failures without depending on cross-event delivery order.
 6. The caller consumes progress and results through task queries, event queries, SSE, or Webhooks.
 7. Ending a conversation preserves its history. A later task with the same key creates a new session.
 

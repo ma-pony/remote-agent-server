@@ -9,7 +9,8 @@ export type CapturedExchange = { request: Buffer; response: Buffer; requestEncod
 export type RelayRoute = { baseUrl: string; credential: string; revoke(): Promise<void> };
 type Upstream = { baseUrl: string; protocol: CaptureProtocol; apiKey: string };
 type Route = { upstream: Upstream; work: Set<Promise<void>>; begin(): unknown;
-  finish(binding: unknown, exchange: CapturedExchange, signal: AbortSignal): void | Promise<void> };
+  finish(binding: unknown, exchange: CapturedExchange, signal: AbortSignal): void | Promise<void>;
+  onAdmit?: () => ((status: number) => void) | void };
 const hopHeaders = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "host"]);
 function headers(input: IncomingHttpHeaders, credentials: boolean): IncomingHttpHeaders {
   const excluded = new Set([...hopHeaders, ...String(input.connection ?? "").toLowerCase().split(",").map((key) => key.trim())]);
@@ -26,12 +27,17 @@ export class UsageHttpRelay {
   private readonly work = new Set<Promise<void>>();
   private observedWork = 0;
   constructor(private readonly limits: { maxBodyBytes?: number; maxObservedRequests?: number } = {}) {}
-  async register<T>(upstream: Upstream, begin: () => T, finish: (binding: T, exchange: CapturedExchange, signal: AbortSignal) => void | Promise<void>): Promise<RelayRoute> {
+  async register<T>(
+    upstream: Upstream,
+    begin: () => T,
+    finish: (binding: T, exchange: CapturedExchange, signal: AbortSignal) => void | Promise<void>,
+    onAdmit?: () => ((status: number) => void) | void
+  ): Promise<RelayRoute> {
     if (this.closed) throw new Error("capture_closed");
     await this.start();
     if (this.closed) throw new Error("capture_closed");
     const token = randomBytes(32).toString("hex");
-    const route: Route = { upstream, begin, work: new Set(), finish: (binding, exchange, signal) => finish(binding as T, exchange, signal) };
+    const route: Route = { upstream, begin, work: new Set(), finish: (binding, exchange, signal) => finish(binding as T, exchange, signal), onAdmit };
     this.routes.set(token, route);
     const port = (this.server!.address() as { port: number }).port;
     return { baseUrl: `http://127.0.0.1:${port}/${token}`, credential: randomBytes(32).toString("hex"), revoke: async () => {
@@ -62,6 +68,7 @@ export class UsageHttpRelay {
         const outbound = headers(req.headers, true);
         if (route.upstream.protocol === "anthropic_messages") outbound["x-api-key"] = route.upstream.apiKey;
         else outbound.authorization = `Bearer ${route.upstream.apiKey}`;
+        const onStatus = route.onAdmit?.();
         let binding: unknown;
         let issue: string | null = null;
         try {
@@ -117,6 +124,7 @@ export class UsageHttpRelay {
         };
         const upstream = (base.protocol === "https:" ? httpsRequest : httpRequest)(base, { method: req.method, headers: outbound }, (response) => {
           exchange.status = response.statusCode ?? 502;
+          onStatus?.(exchange.status);
           exchange.responseEncoding = String(response.headers["content-encoding"] ?? "identity");
           exchange.contentType = String(response.headers["content-type"] ?? "");
           res.writeHead(exchange.status, headers(response.headers, false));

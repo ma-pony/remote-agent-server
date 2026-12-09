@@ -164,7 +164,7 @@ Agent 的 `modelPolicy` 有三种格式：
 2. 服务在 Endpoint 范围内执行幂等检查。
 3. Conversation 存在时复用其 Session；首次调用创建新 Session。
 4. Task 入队后立即返回 ID，Integration 调度器随后创建 Run。
-5. Run Event 被投影为公开 Integration Event，敏感工具参数和 Provider 私有字段不会暴露。
+5. Run Event 被投影为公开 Integration Event，敏感工具参数和 Provider 私有字段不会暴露。当失败存在结构化公开原因（如 `agent_disabled`、`mcp_preflight_failed`、`run_timed_out`、`server_restarted` 以及由上游 HTTP 状态码识别的 `upstream_payment_required` / `upstream_rate_limited` / `upstream_gateway_error`）时，除发送 `message.system.notice` 外，`task.failed` Webhook 载荷也会携带可选的 `notice: { code, message }`，使订阅方无需依赖跨事件到达顺序即可完成失败分类。
 6. 调用方通过 Task 查询、Event 查询、SSE 或 Webhook 获取进度与结果。
 7. Conversation 结束后保留历史记录；以后使用相同 Key 会创建新 Session。
 

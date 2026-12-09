@@ -868,7 +868,11 @@ export class IntegrationStore {
         eventType: "task.failed",
         eventKey: `${id}:task.failed`,
         occurredAt: finishedAt,
-        payload: { status: "failed", error: failure.code }
+        payload: {
+          status: "failed",
+          error: failure.code,
+          notice: { code: failure.code, message: failure.message }
+        }
       });
       this.appendTaskEventInTransaction({
         taskId: id,
@@ -1494,6 +1498,14 @@ export class IntegrationStore {
         code: typeof input.payload.code === "string" ? input.payload.code : "system_notice",
         message: typeof input.payload.message === "string" ? input.payload.message : "System notice"
       };
+    } else if (input.eventType === "task.failed") {
+      const notice = input.payload.notice;
+      if (typeof notice === "object" && notice !== null && !Array.isArray(notice)) {
+        const record = notice as Record<string, unknown>;
+        if (typeof record.code === "string" && record.code.length > 0 && typeof record.message === "string") {
+          payload.notice = { code: record.code, message: record.message };
+        }
+      }
     } else if (input.eventType.startsWith("tool.")) {
       payload.tool = publicToolPayload(input.eventType, input.payload);
     }

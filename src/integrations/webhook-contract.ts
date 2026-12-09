@@ -119,6 +119,10 @@ export const isCurrentWebhookPayload = (
       && validNotice(payload.notice);
   }
   if (!validTask(payload.task)) return false;
+  if (expected.eventType === "task.failed") {
+    return hasExactKeys(payload, baseKeys, ["notice"])
+      && (payload.notice === undefined || validNotice(payload.notice));
+  }
   if (taskEvents.has(expected.eventType)) return hasExactKeys(payload, baseKeys);
   if (expected.eventType === "message.user.received") {
     return hasExactKeys(payload, [...baseKeys, "message"]) && validMessage(payload.message, "user");

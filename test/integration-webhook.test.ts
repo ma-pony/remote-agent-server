@@ -838,6 +838,27 @@ describe("WebhookDispatcher", () => {
       ]);
     }
     expect(JSON.stringify(deliveries)).not.toContain(rawSecret);
+
+    const taskFailedWithNotice = JSON.stringify({
+      ...deliveries["task.failed"]!.payload,
+      notice: { code: "upstream_payment_required", message: "Upstream model provider rejected the request (HTTP 402 / insufficient balance)" }
+    });
+    expect(isCurrentWebhookPayload(taskFailedWithNotice, {
+      eventId: deliveries["task.failed"]!.delivery.eventId,
+      eventType: "task.failed",
+      sequence: deliveries["task.failed"]!.delivery.sequence,
+      endpointId: harness.endpoint.id
+    })).toBe(true);
+    const taskFailedWithBadNotice = JSON.stringify({
+      ...deliveries["task.failed"]!.payload,
+      notice: { code: "", message: "invalid" }
+    });
+    expect(isCurrentWebhookPayload(taskFailedWithBadNotice, {
+      eventId: deliveries["task.failed"]!.delivery.eventId,
+      eventType: "task.failed",
+      sequence: deliveries["task.failed"]!.delivery.sequence,
+      endpointId: harness.endpoint.id
+    })).toBe(false);
     harness.db.close();
   });
 

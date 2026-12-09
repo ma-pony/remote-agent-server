@@ -165,6 +165,9 @@ export class IntegrationProjection implements RunStateProjection, RunEventProjec
   }
 
   private appendTerminalEvent(run: Run, task: IntegrationTask): void {
+    const notice = run.status === "failed" && task.publicNoticeCode !== null && task.publicNoticeMessage !== null
+      ? { code: task.publicNoticeCode, message: task.publicNoticeMessage }
+      : undefined;
     this.dependencies.store.appendTaskEventInTransaction({
       taskId: task.id,
       eventType: `task.${run.status}`,
@@ -172,7 +175,8 @@ export class IntegrationProjection implements RunStateProjection, RunEventProjec
       occurredAt: run.finishedAt!,
       payload: {
         status: run.status,
-        finishedAt: run.finishedAt
+        finishedAt: run.finishedAt,
+        ...(notice === undefined ? {} : { notice })
       }
     });
   }

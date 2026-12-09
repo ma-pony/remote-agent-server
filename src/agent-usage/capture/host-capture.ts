@@ -94,13 +94,19 @@ export class HostUsageCapture {
       historyComplete: input.providerSessionId === null && !previousSession,
       aliases: this.aliases(input.mcpServers), calls, controller: new AbortController()
     };
-    const route = await this.relay.register({ ...upstream, apiKey: this.keys.get(input.provider)! }, () => this.begin(subject),
-      (intent, exchange, signal) => {
-        if (subject.runId !== null && exchange.status > 0) {
-          this.runHttpStatuses.set(subject.runId, exchange.status);
-        }
-        return this.finish(intent, exchange, upstream.protocol, signal);
-      });
+    const route = await this.relay.register(
+      { ...upstream, apiKey: this.keys.get(input.provider)! },
+      () => this.begin(subject),
+      (intent, exchange, signal) => this.finish(intent, exchange, upstream.protocol, signal),
+      () => {
+        const admittedRunId = subject.runId;
+        return (status: number) => {
+          if (admittedRunId !== null && subject.runId === admittedRunId && status > 0) {
+            this.runHttpStatuses.set(admittedRunId, status);
+          }
+        };
+      }
+    );
     this.subjects.set(input.sessionId, Object.assign(subject, { route }));
     // The relay always forwards Provider traffic; capture health is recorded only while analysis is enabled.
     if (this.host.analysisEnabled()) this.recordSession(subject);

@@ -694,8 +694,19 @@ describe("IntegrationProjection", () => {
       dispatchOrder: delivery.dispatchOrder
     }))).toEqual(firstRecovery);
     expect(JSON.stringify(notices)).not.toContain(mcpSecret);
-    expect(harness.store.listDeliveries(taskOnlySubscription.id).map(({ eventType }) => eventType))
+    const taskOnlyDeliveries = harness.store.listDeliveries(taskOnlySubscription.id);
+    expect(taskOnlyDeliveries.map(({ eventType }) => eventType))
       .toEqual(["task.failed", "task.failed", "task.failed", "task.failed", "task.failed"]);
+    expect(taskOnlyDeliveries.map((delivery) => {
+      const payload = JSON.parse(delivery.payloadJson) as { notice?: { code: string; message: string } };
+      return payload.notice?.code;
+    })).toEqual([
+      "agent_disabled",
+      "mcp_preflight_failed",
+      "run_timed_out",
+      "upstream_payment_required",
+      "server_restarted"
+    ]);
     for (const task of [agentTask, mcpTask, timedOutTask, paymentTask, restartedTask]) {
       const publicNotices = listIntegrationTaskEvents(
         harness.store,
