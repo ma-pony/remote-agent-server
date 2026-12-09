@@ -1233,14 +1233,14 @@ describe("RunExecutor", () => {
     setupResult.db.close();
   });
 
-  it("上游模型网关返回 HTTP 402/Insufficient Balance 时即使 Runtime 返回 completed 也转为 failed 并标记 upstream_payment_required", async () => {
+  it("上游 HTTP 状态码为 402 时即使 Runtime 返回 completed 也转为 failed 并标记 upstream_payment_required", async () => {
     const result = deferred<RuntimeTurnResult>();
     const runtime = createFakeRuntime();
     runtime.startTurn = (): RuntimeTurn => ({
       events: {
         async *[Symbol.asyncIterator]() {
-          yield { type: "message", stream: "output", text: 'API Error: 402 {"error":{"message":"Insufficient Balance"}}' };
-          result.resolve({ status: "completed" });
+          yield { type: "message", stream: "output", text: "provider returned error" };
+          result.resolve({ status: "completed", httpStatus: 402 });
         }
       },
       result: result.promise,
@@ -1258,45 +1258,18 @@ describe("RunExecutor", () => {
     setupResult.db.close();
   });
 
-  it("正常代码回复中引用 HTTP 503 代码块不会被误判为网关失败", async () => {
-    const result = deferred<RuntimeTurnResult>();
-    const runtime = createFakeRuntime();
-    runtime.startTurn = (): RuntimeTurn => ({
-      events: {
-        async *[Symbol.asyncIterator]() {
-          yield {
-            type: "message",
-            stream: "output",
-            text: "已修复重试逻辑：\n```python\nif response.status == 503:\n    retry()\n```"
-          };
-          result.resolve({ status: "completed" });
-        }
-      },
-      result: result.promise,
-      cancel: async () => undefined,
-      closeEvents: async () => undefined
-    });
-    const setupResult = setup(runtime);
-
-    const run = await setupResult.executor.execute(setupResult.run.id);
-
-    expect(run.status).toBe("succeeded");
-    expect(run.result).toContain("503");
-    setupResult.db.close();
-  });
-
-  it("简短自然语言回复提及目标站 503 Service Unavailable 或 429 rate limit 不会被误判为网关失败", async () => {
-    for (const text of [
-      "目标站返回 503 Service Unavailable，已暂停等待确认",
-      "目标站点触发 HTTP 429 rate limit exceeded，建议调低并发"
-    ]) {
+  it("上游 HTTP 状态码为 200 或未上报时，即使回复文本包含 API Error: 402 或 503 也不误判失败（不做文本正则匹配）", async () => {
+    for (const [text, httpStatus] of [
+      ['API Error: 402 {"error":{"message":"Insufficient Balance"}}', 200],
+      ["目标站返回 503 Service Unavailable，已暂停等待确认", undefined]
+    ] as const) {
       const result = deferred<RuntimeTurnResult>();
       const runtime = createFakeRuntime();
       runtime.startTurn = (): RuntimeTurn => ({
         events: {
           async *[Symbol.asyncIterator]() {
             yield { type: "message", stream: "output", text };
-            result.resolve({ status: "completed" });
+            result.resolve(httpStatus === undefined ? { status: "completed" } : { status: "completed", httpStatus });
           }
         },
         result: result.promise,
@@ -1313,11 +1286,11 @@ describe("RunExecutor", () => {
     }
   });
 
-  it("Runtime 返回 429 或抛出 503 网关错误时记录对应结构化 publicNoticeCode", async () => {
+  it("Runtime 返回 httpStatus=429 或抛出带结构化 statusCode=503 的异常时记录对应 publicNoticeCode", async () => {
     const runtime429 = createFakeRuntime();
     runtime429.startTurn = (): RuntimeTurn => ({
       events: { async *[Symbol.asyncIterator]() {} },
-      result: Promise.resolve({ status: "failed", message: "API Error: 429 Too Many Requests" }),
+      result: Promise.resolve({ status: "failed", httpStatus: 429, message: "rate limited" }),
       cancel: async () => undefined,
       closeEvents: async () => undefined
     });
@@ -1329,9 +1302,10 @@ describe("RunExecutor", () => {
     setup429.db.close();
 
     const runtime503 = createFakeRuntime();
+    const error503 = Object.assign(new Error("upstream failure"), { data: { httpStatus: 503 } });
     runtime503.startTurn = (): RuntimeTurn => ({
       events: { async *[Symbol.asyncIterator]() {} },
-      result: Promise.reject(new Error("Hermes upstream request failed: HTTP 503 Service Unavailable")),
+      result: Promise.reject(error503),
       cancel: async () => undefined,
       closeEvents: async () => undefined
     });

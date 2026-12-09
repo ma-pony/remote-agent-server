@@ -5,65 +5,68 @@ export type UpstreamGatewayNoticeCode =
 
 export type UpstreamGatewayClassification = {
   code: UpstreamGatewayNoticeCode;
+  httpStatus: number;
   message: string;
 };
 
-const MAX_COMPLETED_OUTPUT_CHARS = 1200;
-
-const PAYMENT_REQUIRED_PATTERN =
-  /(?:api\s+error:\s*402\b|http(?:\s+status)?[\s:=]+402\b|unexpected\s+status\s+402\b|status[=:\s]+402\b|402\s+payment\s+required|insufficient[\s_-]*balance|billing[\s_-]*hard[\s_-]*limit|payment[\s_-]*required|out\s+of\s+credits|quota[\s_-]*exceeded)/i;
-
-const RATE_LIMITED_PATTERN =
-  /(?:api\s+error:\s*429\b|http(?:\s+status)?[\s:=]+429\b|unexpected\s+status\s+429\b|status[=:\s]+429\b|rate[\s_-]*limit[\s_-]*exceeded|too\s+many\s+requests)/i;
-
-const GATEWAY_5XX_PATTERN =
-  /(?:api\s+error:\s*(?:502|503|504)\b|http(?:\s+status)?[\s:=]+(?:502|503|504)\b|unexpected\s+status\s+(?:502|503|504)\b|status[=:\s]+(?:502|503|504)\b|bad\s+gateway|service\s+unavailable|gateway\s+time[- ]?out|upstream\b[^\n]{0,80}\b(?:502|503|504)\b)/i;
-
 /**
- * Only raw provider/SDK terminal error frames emitted as the entire assistant output
- * (e.g. `API Error: 402 ...`, `unexpected status 402 ...`, `Error: 503 ...`) may
- * override a `completed` status. Free-form prose mentioning a target site's 503/429
- * must never be classified as an upstream LLM gateway failure.
+ * Classifies an upstream LLM gateway failure strictly by numeric HTTP status code.
+ * Never parses or regex-matches free-form assistant output or error prose.
  */
-const COMPLETED_OUTPUT_RAW_ERROR_PREFIX =
-  /^(?:api\s+error:\s*(?:402|429|502|503|504)\b|unexpected\s+status\s+(?:402|429|502|503|504)\b|error:\s*(?:402|429|502|503|504)\b)/i;
+export const classifyUpstreamHttpStatus = (
+  status: number | undefined
+): UpstreamGatewayClassification | undefined => {
+  if (typeof status !== "number" || !Number.isInteger(status)) return undefined;
 
-const sanitizeSummary = (text: string): string => text.trim().replace(/\s+/g, " ").slice(0, 240);
-
-/**
- * Classifies an already-failed error or exception message emitted when an upstream
- * LLM gateway rejects the request (HTTP 402/429/502/503/504, insufficient balance, quota).
- */
-export const classifyUpstreamGatewayError = (text: string): UpstreamGatewayClassification | undefined => {
-  const trimmed = text.trim();
-  if (trimmed === "") return undefined;
-
-  if (PAYMENT_REQUIRED_PATTERN.test(trimmed)) {
-    return { code: "upstream_payment_required", message: sanitizeSummary(trimmed) };
+  if (status === 402) {
+    return {
+      code: "upstream_payment_required",
+      httpStatus: status,
+      message: "Upstream model provider rejected the request (HTTP 402 / insufficient balance)"
+    };
   }
-  if (RATE_LIMITED_PATTERN.test(trimmed)) {
-    return { code: "upstream_rate_limited", message: sanitizeSummary(trimmed) };
+  if (status === 429) {
+    return {
+      code: "upstream_rate_limited",
+      httpStatus: status,
+      message: "Upstream model provider rate limited the request (HTTP 429)"
+    };
   }
-  if (GATEWAY_5XX_PATTERN.test(trimmed)) {
-    return { code: "upstream_gateway_error", message: sanitizeSummary(trimmed) };
+  if (status === 502 || status === 503 || status === 504) {
+    return {
+      code: "upstream_gateway_error",
+      httpStatus: status,
+      message: `Upstream model provider gateway error (HTTP ${status})`
+    };
+  }
+  return undefined;
+};
+
+const readNumericStatus = (record: Record<string, unknown>): number | undefined => {
+  for (const key of ["httpStatus", "statusCode", "status"] as const) {
+    const value = record[key];
+    if (typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599) {
+      return value;
+    }
   }
   return undefined;
 };
 
 /**
- * Detects when a provider exited with status="completed" even though its entire
- * output was a raw terminal upstream gateway error frame (e.g. `API Error: 402 ...`).
- *
- * Strictly anchored at the start of output so normal agent replies discussing a
- * target website's 503 Service Unavailable or 429 rate limit are never misclassified.
+ * Extracts a structured numeric HTTP status code from an error object or nested
+ * ACP/cause payload without scanning error text.
  */
-export const classifyCompletedOutputAsGatewayError = (
-  output: string
-): UpstreamGatewayClassification | undefined => {
-  const trimmed = output.trim();
-  if (trimmed === "" || trimmed.length > MAX_COMPLETED_OUTPUT_CHARS) return undefined;
-  if (trimmed.includes("```")) return undefined;
-  if (!COMPLETED_OUTPUT_RAW_ERROR_PREFIX.test(trimmed)) return undefined;
+export const extractHttpStatusFromError = (error: unknown, depth = 0): number | undefined => {
+  if (depth > 4 || typeof error !== "object" || error === null) return undefined;
+  const record = error as Record<string, unknown>;
+  const direct = readNumericStatus(record);
+  if (direct !== undefined) return direct;
 
-  return classifyUpstreamGatewayError(trimmed);
+  for (const nestedKey of ["data", "acp", "error", "cause"] as const) {
+    if (nestedKey in record) {
+      const nested = extractHttpStatusFromError(record[nestedKey], depth + 1);
+      if (nested !== undefined) return nested;
+    }
+  }
+  return undefined;
 };

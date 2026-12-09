@@ -16,8 +16,8 @@ import { SessionManagerError, type SessionManager } from "../sessions/session-ma
 import type { ConcurrencySettingsStore } from "../settings/concurrency-settings-store.js";
 import { RunRepositoryError, type RunRepository } from "./run-repository.js";
 import {
-  classifyCompletedOutputAsGatewayError,
-  classifyUpstreamGatewayError,
+  classifyUpstreamHttpStatus,
+  extractHttpStatusFromError,
   type UpstreamGatewayNoticeCode
 } from "./upstream-gateway-error.js";
 import type { RtkManager } from "../rtk/rtk-manager.js";
@@ -410,14 +410,16 @@ export class RunExecutor {
       await this.cleanupFailedTurn(liveTurn, liveIterator);
       if (error instanceof RunTimedOutError && run.executionContextId !== null) await this.releaseSessionBestEffort(run.sessionId);
       const message = errorMessage(error);
+      const gatewayFailure = classifyUpstreamHttpStatus(extractHttpStatusFromError(error));
       const stableNoticeCode = publicNoticeCode
         ?? (error instanceof SessionManagerError && error.code === "agent_disabled" ? "agent_disabled" : undefined)
-        ?? classifyUpstreamGatewayError(message)?.code;
+        ?? gatewayFailure?.code;
       if (stableNoticeCode !== undefined) {
         this.appendBestEffort(run.id, "status", { status: "failed", publicNoticeCode: stableNoticeCode });
       }
       this.appendBestEffort(run.id, "error", {
         ...(stableNoticeCode === undefined ? {} : { code: stableNoticeCode }),
+        ...(gatewayFailure === undefined ? {} : { httpStatus: gatewayFailure.httpStatus }),
         message
       });
       return this.finishRun(run.id, { status: "failed", error: message }, usage);
@@ -460,10 +462,14 @@ export class RunExecutor {
     usage: Partial<TokenUsage>
   ): Run {
     if (result.status === "completed") {
-      const gatewayFailure = classifyCompletedOutputAsGatewayError(output);
+      const gatewayFailure = classifyUpstreamHttpStatus(result.httpStatus);
       if (gatewayFailure !== undefined) {
         this.appendBestEffort(runId, "status", { status: "failed", publicNoticeCode: gatewayFailure.code });
-        this.appendBestEffort(runId, "error", { code: gatewayFailure.code, message: gatewayFailure.message });
+        this.appendBestEffort(runId, "error", {
+          code: gatewayFailure.code,
+          httpStatus: gatewayFailure.httpStatus,
+          message: gatewayFailure.message
+        });
         return this.finishRun(runId, { status: "failed", error: gatewayFailure.message }, usage);
       }
       return this.finishRun(runId, { status: "succeeded", result: output }, usage);
@@ -472,13 +478,14 @@ export class RunExecutor {
       return this.finishRun(runId, { status: "cancelled" }, usage);
     }
 
-    const gatewayFailure = classifyUpstreamGatewayError(result.message);
+    const gatewayFailure = classifyUpstreamHttpStatus(result.httpStatus);
     if (gatewayFailure !== undefined) {
       this.appendBestEffort(runId, "status", { status: "failed", publicNoticeCode: gatewayFailure.code });
     }
     const errorCode = result.code ?? gatewayFailure?.code;
     this.appendBestEffort(runId, "error", {
       ...(errorCode === undefined ? {} : { code: errorCode }),
+      ...(gatewayFailure === undefined ? {} : { httpStatus: gatewayFailure.httpStatus }),
       message: result.message
     });
     return this.finishRun(runId, { status: "failed", error: result.message }, usage);

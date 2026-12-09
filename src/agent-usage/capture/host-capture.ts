@@ -57,6 +57,7 @@ const MAX_CALLS = 2048;
 export class HostUsageCapture {
   private readonly relay = new UsageHttpRelay();
   private readonly subjects = new Map<number, Subject & { route: RelayRoute }>();
+  private readonly runHttpStatuses = new Map<number, number>();
   constructor(private readonly host: HostUsageCollector, private readonly upstreams: CaptureUpstreams, private readonly keys: Map<string, string>) {
     host.capture = this;
     host.db.exec(`CREATE TABLE IF NOT EXISTS agent_usage_capture_sessions (
@@ -94,7 +95,12 @@ export class HostUsageCapture {
       aliases: this.aliases(input.mcpServers), calls, controller: new AbortController()
     };
     const route = await this.relay.register({ ...upstream, apiKey: this.keys.get(input.provider)! }, () => this.begin(subject),
-      (intent, exchange, signal) => this.finish(intent, exchange, upstream.protocol, signal));
+      (intent, exchange, signal) => {
+        if (subject.runId !== null && exchange.status > 0) {
+          this.runHttpStatuses.set(subject.runId, exchange.status);
+        }
+        return this.finish(intent, exchange, upstream.protocol, signal);
+      });
     this.subjects.set(input.sessionId, Object.assign(subject, { route }));
     // The relay always forwards Provider traffic; capture health is recorded only while analysis is enabled.
     if (this.host.analysisEnabled()) this.recordSession(subject);
@@ -102,6 +108,7 @@ export class HostUsageCapture {
   }
 
   startRun(sessionId: number, runId: number): void {
+    this.runHttpStatuses.delete(runId);
     const subject = this.subjects.get(sessionId);
     if (subject) subject.runId = runId;
   }
@@ -109,6 +116,13 @@ export class HostUsageCapture {
   endRun(sessionId: number, runId: number): void {
     const subject = this.subjects.get(sessionId);
     if (subject?.runId === runId) subject.runId = null;
+  }
+
+  /** Returns and clears the last numeric HTTP status observed on the upstream relay for a Run. */
+  consumeRunHttpStatus(runId: number): number | undefined {
+    const status = this.runHttpStatuses.get(runId);
+    this.runHttpStatuses.delete(runId);
+    return status;
   }
 
   private recordSession(subject: Subject): void {
