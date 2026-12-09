@@ -1232,4 +1232,86 @@ describe("RunExecutor", () => {
     expect(setupResult.sessionManager.get(TEST_SESSION_ID)?.status).toBe("idle");
     setupResult.db.close();
   });
+
+  it("上游模型网关返回 HTTP 402/Insufficient Balance 时即使 Runtime 返回 completed 也转为 failed 并标记 upstream_payment_required", async () => {
+    const result = deferred<RuntimeTurnResult>();
+    const runtime = createFakeRuntime();
+    runtime.startTurn = (): RuntimeTurn => ({
+      events: {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "message", stream: "output", text: 'API Error: 402 {"error":{"message":"Insufficient Balance"}}' };
+          result.resolve({ status: "completed" });
+        }
+      },
+      result: result.promise,
+      cancel: async () => undefined,
+      closeEvents: async () => undefined
+    });
+    const setupResult = setup(runtime);
+
+    const run = await setupResult.executor.execute(setupResult.run.id);
+
+    expect(run.status).toBe("failed");
+    expect(run.error).toContain("402");
+    expect(setupResult.eventStore.list(setupResult.run.id, 0).map((event) => JSON.parse(event.contentJson)))
+      .toContainEqual({ status: "failed", publicNoticeCode: "upstream_payment_required" });
+    setupResult.db.close();
+  });
+
+  it("正常代码回复中引用 HTTP 503 代码块不会被误判为网关失败", async () => {
+    const result = deferred<RuntimeTurnResult>();
+    const runtime = createFakeRuntime();
+    runtime.startTurn = (): RuntimeTurn => ({
+      events: {
+        async *[Symbol.asyncIterator]() {
+          yield {
+            type: "message",
+            stream: "output",
+            text: "已修复重试逻辑：\n```python\nif response.status == 503:\n    retry()\n```"
+          };
+          result.resolve({ status: "completed" });
+        }
+      },
+      result: result.promise,
+      cancel: async () => undefined,
+      closeEvents: async () => undefined
+    });
+    const setupResult = setup(runtime);
+
+    const run = await setupResult.executor.execute(setupResult.run.id);
+
+    expect(run.status).toBe("succeeded");
+    expect(run.result).toContain("503");
+    setupResult.db.close();
+  });
+
+  it("Runtime 返回 429 或抛出 503 网关错误时记录对应结构化 publicNoticeCode", async () => {
+    const runtime429 = createFakeRuntime();
+    runtime429.startTurn = (): RuntimeTurn => ({
+      events: { async *[Symbol.asyncIterator]() {} },
+      result: Promise.resolve({ status: "failed", message: "API Error: 429 Too Many Requests" }),
+      cancel: async () => undefined,
+      closeEvents: async () => undefined
+    });
+    const setup429 = setup(runtime429);
+    const run429 = await setup429.executor.execute(setup429.run.id);
+    expect(run429.status).toBe("failed");
+    expect(setup429.eventStore.list(setup429.run.id, 0).map((event) => JSON.parse(event.contentJson)))
+      .toContainEqual({ status: "failed", publicNoticeCode: "upstream_rate_limited" });
+    setup429.db.close();
+
+    const runtime503 = createFakeRuntime();
+    runtime503.startTurn = (): RuntimeTurn => ({
+      events: { async *[Symbol.asyncIterator]() {} },
+      result: Promise.reject(new Error("Hermes upstream request failed: HTTP 503 Service Unavailable")),
+      cancel: async () => undefined,
+      closeEvents: async () => undefined
+    });
+    const setup503 = setup(runtime503);
+    const run503 = await setup503.executor.execute(setup503.run.id);
+    expect(run503.status).toBe("failed");
+    expect(setup503.eventStore.list(setup503.run.id, 0).map((event) => JSON.parse(event.contentJson)))
+      .toContainEqual({ status: "failed", publicNoticeCode: "upstream_gateway_error" });
+    setup503.db.close();
+  });
 });

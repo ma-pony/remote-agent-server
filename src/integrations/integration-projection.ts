@@ -50,6 +50,18 @@ const PUBLIC_FAILURE_NOTICES = {
   run_timed_out: {
     code: "run_timed_out",
     message: "Agent Run exceeded its configured time limit"
+  },
+  upstream_payment_required: {
+    code: "upstream_payment_required",
+    message: "Upstream model provider rejected the request (HTTP 402 / insufficient balance)"
+  },
+  upstream_rate_limited: {
+    code: "upstream_rate_limited",
+    message: "Upstream model provider rate limited the request (HTTP 429)"
+  },
+  upstream_gateway_error: {
+    code: "upstream_gateway_error",
+    message: "Upstream model provider gateway error (HTTP 5xx)"
   }
 } as const;
 
@@ -132,7 +144,7 @@ export class IntegrationProjection implements RunStateProjection, RunEventProjec
       ? "agent_disabled"
       : run.error === "server_restarted"
         ? "server_restarted"
-        : marker === "mcp_preflight_failed" || marker === "run_timed_out"
+        : marker !== undefined && Object.prototype.hasOwnProperty.call(PUBLIC_FAILURE_NOTICES, marker)
           ? marker
           : undefined;
     if (code === undefined) return undefined;

@@ -15,15 +15,20 @@ class ManagedHermesACPAgent(server.HermesACPAgent):
         agent = state.agent
         original = agent.run_conversation
         failed = False
+        failure_detail = ""
 
         def run_conversation(*args, **kwargs):
-            nonlocal failed
+            nonlocal failed, failure_detail
             try:
                 result = original(*args, **kwargs)
-            except Exception:
+            except Exception as exc:
                 failed = True
+                failure_detail = str(exc)
                 raise
             failed = result.get("failed") is True
+            if failed:
+                raw = result.get("error") or result.get("final_response") or ""
+                failure_detail = " ".join(str(raw).split())[:240]
             return result
 
         agent.run_conversation = run_conversation
@@ -34,7 +39,8 @@ class ManagedHermesACPAgent(server.HermesACPAgent):
 
         # Native prompt() has already saved history and released the running state.
         if failed and response.stop_reason != "cancelled":
-            raise RequestError(-32603, "Hermes upstream request failed")
+            message = f"Hermes upstream request failed: {failure_detail}" if failure_detail else "Hermes upstream request failed"
+            raise RequestError(-32603, message)
         return response
 
 
