@@ -1232,4 +1232,88 @@ describe("RunExecutor", () => {
     expect(setupResult.sessionManager.get(TEST_SESSION_ID)?.status).toBe("idle");
     setupResult.db.close();
   });
+
+  it("上游 HTTP 状态码为 402 时即使 Runtime 返回 completed 也转为 failed 并标记 upstream_payment_required", async () => {
+    const result = deferred<RuntimeTurnResult>();
+    const runtime = createFakeRuntime();
+    runtime.startTurn = (): RuntimeTurn => ({
+      events: {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "message", stream: "output", text: "provider returned error" };
+          result.resolve({ status: "completed", httpStatus: 402 });
+        }
+      },
+      result: result.promise,
+      cancel: async () => undefined,
+      closeEvents: async () => undefined
+    });
+    const setupResult = setup(runtime);
+
+    const run = await setupResult.executor.execute(setupResult.run.id);
+
+    expect(run.status).toBe("failed");
+    expect(run.error).toContain("402");
+    expect(setupResult.eventStore.list(setupResult.run.id, 0).map((event) => JSON.parse(event.contentJson)))
+      .toContainEqual({ status: "failed", publicNoticeCode: "upstream_payment_required" });
+    setupResult.db.close();
+  });
+
+  it("上游 HTTP 状态码为 200 或未上报时，即使回复文本包含 API Error: 402 或 503 也不误判失败（不做文本正则匹配）", async () => {
+    for (const [text, httpStatus] of [
+      ['API Error: 402 {"error":{"message":"Insufficient Balance"}}', 200],
+      ["目标站返回 503 Service Unavailable，已暂停等待确认", undefined]
+    ] as const) {
+      const result = deferred<RuntimeTurnResult>();
+      const runtime = createFakeRuntime();
+      runtime.startTurn = (): RuntimeTurn => ({
+        events: {
+          async *[Symbol.asyncIterator]() {
+            yield { type: "message", stream: "output", text };
+            result.resolve(httpStatus === undefined ? { status: "completed" } : { status: "completed", httpStatus });
+          }
+        },
+        result: result.promise,
+        cancel: async () => undefined,
+        closeEvents: async () => undefined
+      });
+      const setupResult = setup(runtime);
+
+      const run = await setupResult.executor.execute(setupResult.run.id);
+
+      expect(run.status).toBe("succeeded");
+      expect(run.result).toBe(text);
+      setupResult.db.close();
+    }
+  });
+
+  it("Runtime 返回 httpStatus=429 或抛出带结构化 statusCode=503 的异常时记录对应 publicNoticeCode", async () => {
+    const runtime429 = createFakeRuntime();
+    runtime429.startTurn = (): RuntimeTurn => ({
+      events: { async *[Symbol.asyncIterator]() {} },
+      result: Promise.resolve({ status: "failed", httpStatus: 429, message: "rate limited" }),
+      cancel: async () => undefined,
+      closeEvents: async () => undefined
+    });
+    const setup429 = setup(runtime429);
+    const run429 = await setup429.executor.execute(setup429.run.id);
+    expect(run429.status).toBe("failed");
+    expect(setup429.eventStore.list(setup429.run.id, 0).map((event) => JSON.parse(event.contentJson)))
+      .toContainEqual({ status: "failed", publicNoticeCode: "upstream_rate_limited" });
+    setup429.db.close();
+
+    const runtime503 = createFakeRuntime();
+    const error503 = Object.assign(new Error("upstream failure"), { data: { httpStatus: 503 } });
+    runtime503.startTurn = (): RuntimeTurn => ({
+      events: { async *[Symbol.asyncIterator]() {} },
+      result: Promise.reject(error503),
+      cancel: async () => undefined,
+      closeEvents: async () => undefined
+    });
+    const setup503 = setup(runtime503);
+    const run503 = await setup503.executor.execute(setup503.run.id);
+    expect(run503.status).toBe("failed");
+    expect(setup503.eventStore.list(setup503.run.id, 0).map((event) => JSON.parse(event.contentJson)))
+      .toContainEqual({ status: "failed", publicNoticeCode: "upstream_gateway_error" });
+    setup503.db.close();
+  });
 });

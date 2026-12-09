@@ -848,8 +848,16 @@ export class AcpxAgentRuntime implements AgentRuntime {
     }); } catch (error) { this.usageCapture?.endRun(input.sessionId, input.requestId); throw error; }
     const activeTurn = { handle: session.handle, turn };
     this.activeTurns.set(key, activeTurn);
-    const result = turn.result.then(mapResult);
-    void result.then(() => this.usageCapture?.endRun(input.sessionId, input.requestId), () => this.usageCapture?.endRun(input.sessionId, input.requestId));
+    const result = turn.result.then((raw) => {
+      const httpStatus = this.usageCapture?.consumeRunHttpStatus(input.requestId);
+      const mapped = mapResult(raw);
+      if (mapped.status === "cancelled" || httpStatus === undefined) return mapped;
+      return { ...mapped, httpStatus };
+    });
+    void result.then(() => this.usageCapture?.endRun(input.sessionId, input.requestId), () => {
+      this.usageCapture?.consumeRunHttpStatus(input.requestId);
+      this.usageCapture?.endRun(input.sessionId, input.requestId);
+    });
     const clearActiveTurn = (): void => { this.usageCapture?.endRun(input.sessionId, input.requestId); this.clearActiveTurn(key, activeTurn); };
 
     return {

@@ -33,9 +33,9 @@ export type RuntimeEvent =
   | { type: "usage"; usage: Partial<TokenUsage>; observation?: UsageObservation }
   | { type: "error"; code?: string; message: string };
 export type RuntimeTurnResult = (
-  | { status: "completed" }
+  | { status: "completed"; httpStatus?: number }
   | { status: "cancelled" }
-  | { status: "failed"; code?: string; message: string }
+  | { status: "failed"; code?: string; message: string; httpStatus?: number }
 );
 export type RuntimeDoctor = { ok: boolean; message: string; details: string[] };
 export type RuntimeModelCatalogInput = {

@@ -15,6 +15,11 @@ import type { SkillProjector } from "../runtime/skill-projector.js";
 import { SessionManagerError, type SessionManager } from "../sessions/session-manager.js";
 import type { ConcurrencySettingsStore } from "../settings/concurrency-settings-store.js";
 import { RunRepositoryError, type RunRepository } from "./run-repository.js";
+import {
+  classifyUpstreamHttpStatus,
+  extractHttpStatusFromError,
+  type UpstreamGatewayNoticeCode
+} from "./upstream-gateway-error.js";
 import type { RtkManager } from "../rtk/rtk-manager.js";
 
 export type RunExecutorDependencies = {
@@ -120,7 +125,7 @@ export class RunExecutor {
     const analysis = this.usageCollector.runAnalysisEnabled(run.id);
     let liveTurn: RuntimeTurn | undefined;
     let liveIterator: AsyncIterator<RuntimeEvent> | undefined;
-    let publicNoticeCode: "mcp_preflight_failed" | "run_timed_out" | undefined;
+    let publicNoticeCode: "mcp_preflight_failed" | "run_timed_out" | UpstreamGatewayNoticeCode | undefined;
     let usage: Partial<TokenUsage> = {};
     let messageBatch: { stream: "output" | "thought"; text: string; bytes: number } | undefined;
     let messageFlushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -405,12 +410,18 @@ export class RunExecutor {
       await this.cleanupFailedTurn(liveTurn, liveIterator);
       if (error instanceof RunTimedOutError && run.executionContextId !== null) await this.releaseSessionBestEffort(run.sessionId);
       const message = errorMessage(error);
+      const gatewayFailure = classifyUpstreamHttpStatus(extractHttpStatusFromError(error));
       const stableNoticeCode = publicNoticeCode
-        ?? (error instanceof SessionManagerError && error.code === "agent_disabled" ? "agent_disabled" : undefined);
+        ?? (error instanceof SessionManagerError && error.code === "agent_disabled" ? "agent_disabled" : undefined)
+        ?? gatewayFailure?.code;
       if (stableNoticeCode !== undefined) {
         this.appendBestEffort(run.id, "status", { status: "failed", publicNoticeCode: stableNoticeCode });
       }
-      this.appendBestEffort(run.id, "error", { message });
+      this.appendBestEffort(run.id, "error", {
+        ...(stableNoticeCode === undefined ? {} : { code: stableNoticeCode }),
+        ...(gatewayFailure === undefined ? {} : { httpStatus: gatewayFailure.httpStatus }),
+        message
+      });
       return this.finishRun(run.id, { status: "failed", error: message }, usage);
     } finally {
       clearMessageFlushTimer();
@@ -451,14 +462,30 @@ export class RunExecutor {
     usage: Partial<TokenUsage>
   ): Run {
     if (result.status === "completed") {
+      const gatewayFailure = classifyUpstreamHttpStatus(result.httpStatus);
+      if (gatewayFailure !== undefined) {
+        this.appendBestEffort(runId, "status", { status: "failed", publicNoticeCode: gatewayFailure.code });
+        this.appendBestEffort(runId, "error", {
+          code: gatewayFailure.code,
+          httpStatus: gatewayFailure.httpStatus,
+          message: gatewayFailure.message
+        });
+        return this.finishRun(runId, { status: "failed", error: gatewayFailure.message }, usage);
+      }
       return this.finishRun(runId, { status: "succeeded", result: output }, usage);
     }
     if (result.status === "cancelled") {
       return this.finishRun(runId, { status: "cancelled" }, usage);
     }
 
+    const gatewayFailure = classifyUpstreamHttpStatus(result.httpStatus);
+    if (gatewayFailure !== undefined) {
+      this.appendBestEffort(runId, "status", { status: "failed", publicNoticeCode: gatewayFailure.code });
+    }
+    const errorCode = result.code ?? gatewayFailure?.code;
     this.appendBestEffort(runId, "error", {
-      ...(result.code === undefined ? {} : { code: result.code }),
+      ...(errorCode === undefined ? {} : { code: errorCode }),
+      ...(gatewayFailure === undefined ? {} : { httpStatus: gatewayFailure.httpStatus }),
       message: result.message
     });
     return this.finishRun(runId, { status: "failed", error: result.message }, usage);
