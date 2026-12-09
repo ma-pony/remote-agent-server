@@ -19,11 +19,20 @@ const RATE_LIMITED_PATTERN =
 const GATEWAY_5XX_PATTERN =
   /(?:api\s+error:\s*(?:502|503|504)\b|http(?:\s+status)?[\s:=]+(?:502|503|504)\b|unexpected\s+status\s+(?:502|503|504)\b|status[=:\s]+(?:502|503|504)\b|bad\s+gateway|service\s+unavailable|gateway\s+time[- ]?out|upstream\b[^\n]{0,80}\b(?:502|503|504)\b)/i;
 
+/**
+ * Only raw provider/SDK terminal error frames emitted as the entire assistant output
+ * (e.g. `API Error: 402 ...`, `unexpected status 402 ...`, `Error: 503 ...`) may
+ * override a `completed` status. Free-form prose mentioning a target site's 503/429
+ * must never be classified as an upstream LLM gateway failure.
+ */
+const COMPLETED_OUTPUT_RAW_ERROR_PREFIX =
+  /^(?:api\s+error:\s*(?:402|429|502|503|504)\b|unexpected\s+status\s+(?:402|429|502|503|504)\b|error:\s*(?:402|429|502|503|504)\b)/i;
+
 const sanitizeSummary = (text: string): string => text.trim().replace(/\s+/g, " ").slice(0, 240);
 
 /**
- * Classifies an error or failure message emitted when an upstream LLM gateway
- * rejects the request (HTTP 402/429/502/503/504, insufficient balance, quota).
+ * Classifies an already-failed error or exception message emitted when an upstream
+ * LLM gateway rejects the request (HTTP 402/429/502/503/504, insufficient balance, quota).
  */
 export const classifyUpstreamGatewayError = (text: string): UpstreamGatewayClassification | undefined => {
   const trimmed = text.trim();
@@ -42,12 +51,11 @@ export const classifyUpstreamGatewayError = (text: string): UpstreamGatewayClass
 };
 
 /**
- * Detects when a provider exited with status="completed" even though its only
- * output was a terminal upstream gateway error (e.g. `API Error: 402 ...`).
+ * Detects when a provider exited with status="completed" even though its entire
+ * output was a raw terminal upstream gateway error frame (e.g. `API Error: 402 ...`).
  *
- * Conservative by design: ignores long multi-paragraph replies or replies
- * containing markdown code fences so normal coding discussions quoting HTTP
- * errors are never misclassified as run failures.
+ * Strictly anchored at the start of output so normal agent replies discussing a
+ * target website's 503 Service Unavailable or 429 rate limit are never misclassified.
  */
 export const classifyCompletedOutputAsGatewayError = (
   output: string
@@ -55,6 +63,7 @@ export const classifyCompletedOutputAsGatewayError = (
   const trimmed = output.trim();
   if (trimmed === "" || trimmed.length > MAX_COMPLETED_OUTPUT_CHARS) return undefined;
   if (trimmed.includes("```")) return undefined;
+  if (!COMPLETED_OUTPUT_RAW_ERROR_PREFIX.test(trimmed)) return undefined;
 
   return classifyUpstreamGatewayError(trimmed);
 };

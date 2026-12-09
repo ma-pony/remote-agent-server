@@ -1285,6 +1285,34 @@ describe("RunExecutor", () => {
     setupResult.db.close();
   });
 
+  it("简短自然语言回复提及目标站 503 Service Unavailable 或 429 rate limit 不会被误判为网关失败", async () => {
+    for (const text of [
+      "目标站返回 503 Service Unavailable，已暂停等待确认",
+      "目标站点触发 HTTP 429 rate limit exceeded，建议调低并发"
+    ]) {
+      const result = deferred<RuntimeTurnResult>();
+      const runtime = createFakeRuntime();
+      runtime.startTurn = (): RuntimeTurn => ({
+        events: {
+          async *[Symbol.asyncIterator]() {
+            yield { type: "message", stream: "output", text };
+            result.resolve({ status: "completed" });
+          }
+        },
+        result: result.promise,
+        cancel: async () => undefined,
+        closeEvents: async () => undefined
+      });
+      const setupResult = setup(runtime);
+
+      const run = await setupResult.executor.execute(setupResult.run.id);
+
+      expect(run.status).toBe("succeeded");
+      expect(run.result).toBe(text);
+      setupResult.db.close();
+    }
+  });
+
   it("Runtime 返回 429 或抛出 503 网关错误时记录对应结构化 publicNoticeCode", async () => {
     const runtime429 = createFakeRuntime();
     runtime429.startTurn = (): RuntimeTurn => ({
