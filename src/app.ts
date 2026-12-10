@@ -179,11 +179,19 @@ export const buildApp = (deps: AppDependencies): FastifyInstance => {
     retentionMs: deps.config.sessionRetentionMs,
     intervalMs: 10 * 60 * 1000
   });
+  const decryptRuntimeOverrides = (encrypted: string): import("./integrations/runtime-overrides.js").TaskRuntimeOverrides | undefined => {
+    try {
+      return JSON.parse(secrets.decrypt(encrypted)) as import("./integrations/runtime-overrides.js").TaskRuntimeOverrides;
+    } catch {
+      return undefined;
+    }
+  };
   let eventStore = deps.eventStore;
   const integrationProjection = deps.integrationProjection ?? new IntegrationProjection({
     db: deps.db,
     store: integrationStore,
-    listEvents: (runId) => eventStore!.list(runId, 0)
+    listEvents: (runId) => eventStore!.list(runId, 0),
+    decryptRuntimeOverrides
   });
   const runRepository = deps.runRepository ?? new RunRepository({ db: deps.db, projection: integrationProjection });
   eventStore ??= new EventStore({ db: deps.db, projection: integrationProjection });
@@ -204,7 +212,11 @@ export const buildApp = (deps: AppDependencies): FastifyInstance => {
     mcpPreparer,
     providerExtensionManager,
     runtimeSettings: concurrencySettingsStore,
-    runTimeoutMs: deps.config.runTimeoutMs
+    runTimeoutMs: deps.config.runTimeoutMs,
+    runtimeOverridesResolver: (runId) => {
+      const task = integrationStore.getTaskByRun(runId);
+      return task?.encryptedRuntimeOverrides ? decryptRuntimeOverrides(task.encryptedRuntimeOverrides) : undefined;
+    }
   });
   const scheduler = new RunScheduler({
     runRepository,

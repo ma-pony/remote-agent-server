@@ -29,7 +29,21 @@ export class RunMcpPreparer {
     this.dependencies.observer?.revokeSession(context.sessionId, observer ? new Set(resolved.map((item) => item.id)) : new Set());
     if (resolved.length === 0) return [];
     return Promise.all(resolved.map(async (item) => {
-      const { allowedTools, ...upstream } = item.server;
+      const { allowedTools: configuredAllowedTools, ...baseUpstream } = item.server;
+      const headerPatch = context.mcpHeaderOverrides?.[baseUpstream.name];
+      const upstream: RuntimeMcpServer = baseUpstream.type === "http" && headerPatch !== undefined
+        ? {
+            ...baseUpstream,
+            headers: mergeHttpHeaders(baseUpstream.headers, headerPatch)
+          }
+        : baseUpstream;
+      const overrideAllowedTools = context.toolAllowlistOverrides?.[baseUpstream.name];
+      // Runtime overrides may only narrow the configured allowlist, never widen it.
+      const allowedTools = overrideAllowedTools === undefined
+        ? configuredAllowedTools
+        : configuredAllowedTools === undefined
+          ? [...new Set(overrideAllowedTools)]
+          : configuredAllowedTools.filter((name) => overrideAllowedTools.includes(name));
       const result = await this.dependencies.checker.check(upstream, item.checkTimeoutMs);
       this.dependencies.manager.recordCheckResult(item.id, result);
       const startupTimeoutSeconds = Math.max(1, Math.ceil(item.checkTimeoutMs / 1000));
@@ -53,3 +67,17 @@ export class RunMcpPreparer {
     });
   }
 }
+
+const mergeHttpHeaders = (
+  existing: Array<{ name: string; value: string }>,
+  overrides: Record<string, string>
+): Array<{ name: string; value: string }> => {
+  const merged = existing.map((entry) => ({ ...entry }));
+  for (const [name, value] of Object.entries(overrides)) {
+    const normalized = name.toLowerCase();
+    const index = merged.findIndex((entry) => entry.name.toLowerCase() === normalized);
+    if (index >= 0) merged[index] = { name, value };
+    else merged.push({ name, value });
+  }
+  return merged;
+};

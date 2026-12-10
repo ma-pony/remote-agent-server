@@ -4,7 +4,8 @@ import type { Event, Run } from "../domain.js";
 import type { RunEventProjection } from "../events/event-store.js";
 import type { RunStateProjection } from "../runs/run-repository.js";
 import type { IntegrationStore } from "./integration-store.js";
-import type { IntegrationTask } from "./integration-types.js";
+import type { IntegrationTask, TaskRuntimeOverrides } from "./integration-types.js";
+import { extractStructuredOutput, resolveStopReason } from "./runtime-overrides.js";
 
 export type { RunEventProjection, RunStateProjection };
 
@@ -13,6 +14,7 @@ export type IntegrationProjectionDependencies = {
   store: IntegrationStore;
   listEvents(runId: number): Event[];
   notify?: () => void;
+  decryptRuntimeOverrides?: (encrypted: string) => TaskRuntimeOverrides | undefined;
 };
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
@@ -50,6 +52,10 @@ const PUBLIC_FAILURE_NOTICES = {
   run_timed_out: {
     code: "run_timed_out",
     message: "Agent Run exceeded its configured time limit"
+  },
+  run_max_steps_exceeded: {
+    code: "run_max_steps_exceeded",
+    message: "Agent Run exceeded its configured maxSteps limit"
   },
   upstream_payment_required: {
     code: "upstream_payment_required",
@@ -93,11 +99,26 @@ export class IntegrationProjection implements RunStateProjection, RunEventProjec
   }
 
   onFinished(run: Run): undefined {
-    if (this.dependencies.store.getTaskByRun(run.id) === undefined) return undefined;
+    const existingTask = this.dependencies.store.getTaskByRun(run.id);
+    if (existingTask === undefined) return undefined;
     const completionEvents = this.completionEvents(run.id);
-    const task = this.dependencies.store.finishTaskInTransaction(run, this.publicFailureNotice(run, completionEvents));
+    const notice = this.publicFailureNotice(run, completionEvents);
+    const output = this.agentOutput(completionEvents);
+    const outputSchema = this.resolveOutputSchema(existingTask);
+    const structuredOutput = run.status === "succeeded" && outputSchema !== undefined
+      ? extractStructuredOutput(output, outputSchema)
+      : undefined;
+    const stopReason = run.status === "succeeded" || run.status === "failed" || run.status === "cancelled"
+      ? (run.status === "succeeded" && outputSchema !== undefined && structuredOutput === undefined
+        ? "invalid_structured_output"
+        : resolveStopReason(run.status, notice?.code))
+      : null;
+    const task = this.dependencies.store.finishTaskInTransaction(run, notice, {
+      stopReason,
+      structuredOutputJson: structuredOutput === undefined ? null : JSON.stringify(structuredOutput)
+    });
     if (task === undefined) return undefined;
-    this.appendFinishedEvents(run, task, completionEvents);
+    this.appendFinishedEvents(run, task, completionEvents, structuredOutput);
     return undefined;
   }
 
@@ -125,11 +146,38 @@ export class IntegrationProjection implements RunStateProjection, RunEventProjec
     }));
   }
 
-  private appendFinishedEvents(run: Run, task: IntegrationTask, events: Event[]): void {
-    this.appendTerminalEvent(run, task);
+  private appendFinishedEvents(
+    run: Run,
+    task: IntegrationTask,
+    events: Event[],
+    structuredOutput?: Record<string, unknown>
+  ): void {
+    this.appendTerminalEvent(run, task, structuredOutput);
     this.appendSystemNotice(run, task);
     const output = this.agentOutput(events);
     if (output !== "") this.appendAgentReply(run, task, output);
+  }
+
+  private resolveOutputSchema(task: IntegrationTask) {
+    if (task.encryptedRuntimeOverrides === null || this.dependencies.decryptRuntimeOverrides === undefined) return undefined;
+    try {
+      const overrides = this.dependencies.decryptRuntimeOverrides(task.encryptedRuntimeOverrides);
+      return overrides?.outputSchema;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private publicUsageSummary(run: Run): Record<string, number> | undefined {
+    const summary: Record<string, number> = {};
+    if (typeof run.usage?.inputTokens === "number") summary.inputTokens = run.usage.inputTokens;
+    if (typeof run.usage?.outputTokens === "number") summary.outputTokens = run.usage.outputTokens;
+    if (typeof run.usage?.totalTokens === "number") summary.totalTokens = run.usage.totalTokens;
+    if (run.startedAt !== null && run.finishedAt !== null) {
+      const durationMs = Date.parse(run.finishedAt) - Date.parse(run.startedAt);
+      if (Number.isFinite(durationMs) && durationMs >= 0) summary.durationMs = Math.round(durationMs);
+    }
+    return Object.keys(summary).length > 0 ? summary : undefined;
   }
 
   private publicFailureNotice(run: Run, events: Event[]): { code: string; message: string; eventSeq: number | null } | undefined {
@@ -164,10 +212,14 @@ export class IntegrationProjection implements RunStateProjection, RunEventProjec
     });
   }
 
-  private appendTerminalEvent(run: Run, task: IntegrationTask): void {
+  private appendTerminalEvent(run: Run, task: IntegrationTask, structuredOutput?: Record<string, unknown>): void {
     const notice = run.status === "failed" && task.publicNoticeCode !== null && task.publicNoticeMessage !== null
       ? { code: task.publicNoticeCode, message: task.publicNoticeMessage }
       : undefined;
+    const resolvedStructuredOutput = structuredOutput ?? (
+      task.structuredOutputJson !== null ? record(JSON.parse(task.structuredOutputJson)) : undefined
+    );
+    const usage = this.publicUsageSummary(run);
     this.dependencies.store.appendTaskEventInTransaction({
       taskId: task.id,
       eventType: `task.${run.status}`,
@@ -176,6 +228,9 @@ export class IntegrationProjection implements RunStateProjection, RunEventProjec
       payload: {
         status: run.status,
         finishedAt: run.finishedAt,
+        ...(task.stopReason !== null ? { stopReason: task.stopReason } : {}),
+        ...(usage !== undefined ? { usage } : {}),
+        ...(resolvedStructuredOutput !== undefined ? { structuredOutput: resolvedStructuredOutput } : {}),
         ...(notice === undefined ? {} : { notice })
       }
     });

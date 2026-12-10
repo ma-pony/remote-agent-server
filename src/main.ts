@@ -119,7 +119,14 @@ export const startServer = async (options: StartServerOptions = {}): Promise<Run
     const integrationProjection = new IntegrationProjection({
       db,
       store: integrationStore,
-      listEvents: (runId) => eventStore.list(runId, 0)
+      listEvents: (runId) => eventStore.list(runId, 0),
+      decryptRuntimeOverrides: (encrypted) => {
+        try {
+          return JSON.parse(secrets.decrypt(encrypted)) as import("./integrations/runtime-overrides.js").TaskRuntimeOverrides;
+        } catch {
+          return undefined;
+        }
+      }
     });
     const runRepository = new RunRepository({ db, projection: integrationProjection });
     eventStore = new EventStore({ db, projection: integrationProjection });

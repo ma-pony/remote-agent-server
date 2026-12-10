@@ -11,8 +11,10 @@ import type {
   ExternalIntegrationTask,
   IntegrationConversation,
   IntegrationEndpoint,
-  IntegrationTask
+  IntegrationTask,
+  TaskRuntimeOverrides
 } from "./integration-types.js";
+import { appendOutputSchemaInstruction, fingerprintRuntimeOverrides } from "./runtime-overrides.js";
 
 export type SubmitIntegrationTaskInput = {
   attachments?: AttachmentInput[];
@@ -20,6 +22,7 @@ export type SubmitIntegrationTaskInput = {
   conversationKey?: string;
   message: string;
   parameters: Record<string, string>;
+  runtimeOverrides?: TaskRuntimeOverrides;
 };
 
 export type IntegrationCoordinatorErrorCode =
@@ -43,7 +46,8 @@ export const integrationRequestFingerprint = (input: SubmitIntegrationTaskInput)
     ...(input.attachments?.length ? { attachments: input.attachments.map(({ name, mediaType, data }) => ({ name, mediaType, sha256: createHash("sha256").update(data, "base64").digest("hex") })) } : {}),
     parameters: Object.fromEntries(
       Object.entries(input.parameters).sort(([left], [right]) => left.localeCompare(right))
-    )
+    ),
+    ...(input.runtimeOverrides !== undefined ? { runtimeOverrides: fingerprintRuntimeOverrides(input.runtimeOverrides) } : {})
   }), "utf8").digest("hex");
 
 /** Coordinates external requests without performing workspace I/O inside SQLite transactions. */
@@ -72,7 +76,13 @@ export class IntegrationCoordinator {
 
       const resolvedParameters = this.dependencies.endpointManager.resolveRequest(endpoint.id, input.parameters);
       const encryptedParameters = this.dependencies.secrets.encrypt(JSON.stringify(resolvedParameters));
-      const effectivePrompt = this.effectivePrompt(endpoint.promptPrefix, input.message);
+      const encryptedRuntimeOverrides = input.runtimeOverrides === undefined
+        ? null
+        : this.dependencies.secrets.encrypt(JSON.stringify(input.runtimeOverrides));
+      const effectivePrompt = appendOutputSchemaInstruction(
+        this.effectivePrompt(endpoint.promptPrefix, input.message),
+        input.runtimeOverrides?.outputSchema
+      );
       const activeConversation = input.conversationKey === undefined
         ? undefined
         : this.dependencies.store.getActiveConversation(endpoint.id, input.conversationKey);
@@ -120,6 +130,7 @@ export class IntegrationCoordinator {
             message: input.message,
             effectivePrompt,
             encryptedParameters,
+            encryptedRuntimeOverrides,
             attachments: input.attachments
           });
           this.dependencies.store.appendTaskEventInTransaction({
@@ -180,7 +191,8 @@ export class IntegrationCoordinator {
       conversationKey,
       sessionId: task.sessionId,
       runId: task.runId,
-      status: task.status
+      status: task.status,
+      ...(task.encryptedRuntimeOverrides !== null && task.stopReason !== null ? { stopReason: task.stopReason } : {})
     };
   }
 

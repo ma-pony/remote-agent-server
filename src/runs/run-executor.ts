@@ -21,6 +21,7 @@ import {
   type UpstreamGatewayNoticeCode
 } from "./upstream-gateway-error.js";
 import type { RtkManager } from "../rtk/rtk-manager.js";
+import type { TaskRuntimeOverrides } from "../integrations/runtime-overrides.js";
 
 export type RunExecutorDependencies = {
   rtkManager?: Pick<RtkManager, "resolveForRun">;
@@ -34,6 +35,7 @@ export type RunExecutorDependencies = {
   runtimeSettings?: Pick<ConcurrencySettingsStore, "getRuntime">;
   runTimeoutMs?: number;
   usageCollector?: HostUsageCollector;
+  runtimeOverridesResolver?: (runId: number) => TaskRuntimeOverrides | undefined;
 };
 
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
@@ -45,6 +47,12 @@ const DEFAULT_RUN_TIMEOUT_MS = 60 * 60 * 1000;
 class RunTimedOutError extends Error {
   constructor() {
     super("run_timed_out");
+  }
+}
+
+class RunMaxStepsExceededError extends Error {
+  constructor(maxSteps: number) {
+    super(`run_max_steps_exceeded:${maxSteps}`);
   }
 }
 
@@ -87,6 +95,7 @@ export class RunExecutor {
   private readonly runtimeSettings: Pick<ConcurrencySettingsStore, "getRuntime"> | undefined;
   private readonly runTimeoutMs: number;
   private readonly usageCollector: HostUsageCollector;
+  private readonly runtimeOverridesResolver?: (runId: number) => TaskRuntimeOverrides | undefined;
   private readonly cancellationIntents = new Set<number>();
   private readonly usageCancellations = new Map<number, AbortController>();
 
@@ -101,7 +110,8 @@ export class RunExecutor {
     providerExtensionManager,
     runtimeSettings,
     runTimeoutMs = DEFAULT_RUN_TIMEOUT_MS,
-    usageCollector
+    usageCollector,
+    runtimeOverridesResolver
   }: RunExecutorDependencies) {
     this.rtkManager = rtkManager;
     this.runtime = runtime;
@@ -114,6 +124,7 @@ export class RunExecutor {
     this.runtimeSettings = runtimeSettings;
     this.runTimeoutMs = runTimeoutMs;
     this.usageCollector = usageCollector ?? sessionManager.usageCollector;
+    this.runtimeOverridesResolver = runtimeOverridesResolver;
   }
 
   /**
@@ -125,7 +136,7 @@ export class RunExecutor {
     const analysis = this.usageCollector.runAnalysisEnabled(run.id);
     let liveTurn: RuntimeTurn | undefined;
     let liveIterator: AsyncIterator<RuntimeEvent> | undefined;
-    let publicNoticeCode: "mcp_preflight_failed" | "run_timed_out" | UpstreamGatewayNoticeCode | undefined;
+    let publicNoticeCode: "mcp_preflight_failed" | "run_timed_out" | "run_max_steps_exceeded" | UpstreamGatewayNoticeCode | undefined;
     let usage: Partial<TokenUsage> = {};
     let messageBatch: { stream: "output" | "thought"; text: string; bytes: number } | undefined;
     let messageFlushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -174,9 +185,16 @@ export class RunExecutor {
     };
 
     try {
-      const runTimeoutMs = this.runtimeSettings === undefined
+      const runtimeOverrides = this.runtimeOverridesResolver?.(run.id);
+      const configuredTimeoutMs = this.runtimeSettings === undefined
         ? this.runTimeoutMs
         : this.runtimeSettings.getRuntime().runTimeoutMinutes * 60 * 1000;
+      const overrideTimeoutMs = runtimeOverrides?.execution?.timeoutSeconds !== undefined
+        ? runtimeOverrides.execution.timeoutSeconds * 1000
+        : undefined;
+      const runTimeoutMs = overrideTimeoutMs === undefined
+        ? configuredTimeoutMs
+        : Math.min(configuredTimeoutMs, overrideTimeoutMs);
       const timeoutOutcome = new Promise<{ source: "timeout" }>((resolve) => {
         runTimeoutTimer = setTimeout(() => {
           usageController.abort();
@@ -213,7 +231,9 @@ export class RunExecutor {
           sessionId: session.id,
           runId: run.id,
           workspacePath: session.workspacePath,
-          browserProfilePath
+          browserProfilePath,
+          ...(runtimeOverrides?.mcpHeaders !== undefined ? { mcpHeaderOverrides: runtimeOverrides.mcpHeaders } : {}),
+          ...(runtimeOverrides?.toolAllowlist?.mcp !== undefined ? { toolAllowlistOverrides: runtimeOverrides.toolAllowlist.mcp } : {})
         });
         mcpServers = mcpPreparation instanceof Promise
           ? await withinRunTimeout(mcpPreparation)
@@ -227,8 +247,15 @@ export class RunExecutor {
       const pluginSkills = providerMatchesAgent
         ? await withinRunTimeout(this.providerExtensionManager.enabledSkills(agent.id))
         : [];
-      const { memory, revision: skillsRevision, projectedSkills } = this.skillProjector.prepare(agent, { ...session, storageKey: executionContext.legacyStorageSessionId === null
-        ? executionContextStorageKey(executionContext.id) : String(executionContext.legacyStorageSessionId) }, pluginSkills);
+      const skillSession = {
+        ...session,
+        storageKey: executionContext.legacyStorageSessionId === null
+          ? executionContextStorageKey(executionContext.id)
+          : String(executionContext.legacyStorageSessionId)
+      };
+      const { memory, revision: skillsRevision, projectedSkills } = runtimeOverrides?.skills !== undefined
+        ? this.skillProjector.prepare(agent, skillSession, pluginSkills, runtimeOverrides.skills)
+        : this.skillProjector.prepare(agent, skillSession, pluginSkills);
       this.runRepository.setSkillsRevision(run.id, skillsRevision);
       if (analysis) try {
         this.usageCollector.runtimeCapabilities.recordRun(run.id);
@@ -317,6 +344,9 @@ export class RunExecutor {
         (result) => ({ source: "result", result }),
         (error: unknown) => ({ source: "result_error", error })
       );
+      const maxSteps = runtimeOverrides?.execution?.maxSteps;
+      const seenToolCalls = new Set<string>();
+      let anonymousToolStepCounter = 0;
       let nextEvent = this.nextEvent(iterator);
       let result: RuntimeTurnResult | undefined;
 
@@ -391,14 +421,29 @@ export class RunExecutor {
         }
         const event = persistedEvent(runtimeEvent);
         this.eventStore.append(run.id, event.type, event.content);
-        if (analysis && runtimeEvent.type === "tool") {
-          try {
-            await this.usageCollector.runtimeCapabilities.recordTool(run.id, runtimeEvent.content, undefined, usageController.signal);
-          } catch (error) {
-            // Observability failure must not change the model's business result or expose payloads.
-            if (usageController.signal.aborted) this.usageCollector.contentBackfill.schedule(run.id, null);
-            else if (error instanceof UsageError && error.code === "usage_tokenizer_pending") this.usageCollector.contentBackfill.schedule(run.id);
-            else console.error(`runtime_capability_persistence_failed runId=${run.id}`);
+        if (runtimeEvent.type === "tool") {
+          if (analysis) {
+            try {
+              await this.usageCollector.runtimeCapabilities.recordTool(run.id, runtimeEvent.content, undefined, usageController.signal);
+            } catch (error) {
+              // Observability failure must not change the model's business result or expose payloads.
+              if (usageController.signal.aborted) this.usageCollector.contentBackfill.schedule(run.id, null);
+              else if (error instanceof UsageError && error.code === "usage_tokenizer_pending") this.usageCollector.contentBackfill.schedule(run.id);
+              else console.error(`runtime_capability_persistence_failed runId=${run.id}`);
+            }
+          }
+          if (maxSteps !== undefined) {
+            const rawToolCallId = runtimeEvent.content.toolCallId;
+            const stepKey = typeof rawToolCallId === "string" && rawToolCallId.trim() !== ""
+              ? rawToolCallId.trim()
+              : `anon:${anonymousToolStepCounter += 1}`;
+            seenToolCalls.add(stepKey);
+            if (seenToolCalls.size > maxSteps) {
+              publicNoticeCode = "run_max_steps_exceeded";
+              usageController.abort();
+              runAbortController.abort();
+              throw new RunMaxStepsExceededError(maxSteps);
+            }
           }
         }
         nextEvent = this.nextEvent(iterator);
@@ -408,7 +453,9 @@ export class RunExecutor {
     } catch (error) {
       clearMessageFlushTimer();
       await this.cleanupFailedTurn(liveTurn, liveIterator);
-      if (error instanceof RunTimedOutError && run.executionContextId !== null) await this.releaseSessionBestEffort(run.sessionId);
+      if ((error instanceof RunTimedOutError || error instanceof RunMaxStepsExceededError) && run.executionContextId !== null) {
+        await this.releaseSessionBestEffort(run.sessionId);
+      }
       const message = errorMessage(error);
       const gatewayFailure = classifyUpstreamHttpStatus(extractHttpStatusFromError(error));
       const stableNoticeCode = publicNoticeCode
