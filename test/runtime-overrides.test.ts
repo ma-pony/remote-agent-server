@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -16,7 +16,6 @@ import type { McpChecker } from "../src/mcp/mcp-checker.js";
 import { McpManager } from "../src/mcp/mcp-manager.js";
 import { RunMcpPreparer } from "../src/mcp/run-mcp-preparer.js";
 import { SecretStore } from "../src/mcp/secret-store.js";
-import { SkillProjector } from "../src/runtime/skill-projector.js";
 import type { WorkspaceManager } from "../src/workspaces/workspace-manager.js";
 import { createFakeRuntime, createTestDatabase } from "./helpers.js";
 
@@ -31,7 +30,6 @@ afterEach(async () => {
 describe("runtimeOverrides contract, narrowing & webhook projection", () => {
   it("validates runtimeOverrides and rejects forbidden MCP headers or control characters", () => {
     const valid = runtimeOverridesSchema.safeParse({
-      skills: ["triage-skill"],
       toolAllowlist: { mcp: { "ops-mcp": ["read_alert", "submit_verdict"] } },
       mcpHeaders: { "ops-mcp": { "X-Execution-Lease": "lease-token-123" } },
       execution: { timeoutSeconds: 120, maxSteps: 20 },
@@ -49,6 +47,10 @@ describe("runtimeOverrides contract, narrowing & webhook projection", () => {
       }
     });
     expect(valid.success).toBe(true);
+
+    expect(runtimeOverridesSchema.safeParse({
+      skills: ["triage-skill"]
+    }).success).toBe(false);
 
     expect(runtimeOverridesSchema.safeParse({
       execution: { modelProfile: "fast" }
@@ -150,28 +152,6 @@ describe("runtimeOverrides contract, narrowing & webhook projection", () => {
       { name: "X-Ticket-Lease", value: "lease-abc" }
     ]);
     expect(prepared[0]?.usageIdentity?.tools).toEqual(["tool_read"]);
-  });
-
-  it("narrows projected skills when runtimeOverrides.skills is provided", () => {
-    const dataDir = mkdtempSync(join(tmpdir(), "remote-agent-skill-override-"));
-    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
-
-    for (const skill of ["skill-a", "skill-b"]) {
-      const dir = join(dataDir, "agents", "1", "skills", skill);
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, "SKILL.md"), `# ${skill}\n`);
-    }
-    const workspacePath = join(dataDir, "workspace");
-    mkdirSync(workspacePath, { recursive: true });
-
-    const projector = new SkillProjector(dataDir);
-    const projection = projector.prepare(
-      { id: 1, provider: "codex" },
-      { id: 10, workspacePath },
-      [],
-      ["skill-b"]
-    );
-    expect(projection.projectedSkills?.map((s) => s.name)).toEqual(["skill-b"]);
   });
 
   it("persists encrypted runtimeOverrides and emits stopReason, usage, and structuredOutput in webhook payload", async () => {

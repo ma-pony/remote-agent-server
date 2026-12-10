@@ -253,9 +253,11 @@ export class RunExecutor {
           ? executionContextStorageKey(executionContext.id)
           : String(executionContext.legacyStorageSessionId)
       };
-      const { memory, revision: skillsRevision, projectedSkills } = runtimeOverrides?.skills !== undefined
-        ? this.skillProjector.prepare(agent, skillSession, pluginSkills, runtimeOverrides.skills)
-        : this.skillProjector.prepare(agent, skillSession, pluginSkills);
+      const { memory, revision: skillsRevision, projectedSkills } = this.skillProjector.prepare(
+        agent,
+        skillSession,
+        pluginSkills
+      );
       this.runRepository.setSkillsRevision(run.id, skillsRevision);
       if (analysis) try {
         this.usageCollector.runtimeCapabilities.recordRun(run.id);

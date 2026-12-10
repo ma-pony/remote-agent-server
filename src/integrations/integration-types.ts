@@ -12,7 +12,6 @@ export type TaskExecutionOverrides = {
 };
 
 export type TaskRuntimeOverrides = {
-  skills?: string[];
   toolAllowlist?: {
     mcp?: Record<string, string[]>;
   };

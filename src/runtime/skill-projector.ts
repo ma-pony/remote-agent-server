@@ -74,12 +74,7 @@ export class SkillProjector {
     this.fileSystem = { ...nodeFileSystem, ...fileSystem };
   }
 
-  prepare(
-    agent: SkillProjectionAgent,
-    session: SkillProjectionSession,
-    pluginSkills: readonly SkillCatalogItem[] = [],
-    allowedSkills?: readonly string[]
-  ): SkillProjection {
+  prepare(agent: SkillProjectionAgent, session: SkillProjectionSession, pluginSkills: readonly SkillCatalogItem[] = []): SkillProjection {
     const agentDirectory = join(this.dataDir, "agents", String(agent.id));
     const memoryPath = join(agentDirectory, "MEMORY.md");
     const memory = this.fileSystem.exists(memoryPath) ? this.fileSystem.read(memoryPath) : "";
@@ -103,16 +98,9 @@ export class SkillProjector {
     this.fileSystem.mkdir(temporary);
     this.fileSystem.mkdir(backup);
     try {
-      const allowedSet = allowedSkills !== undefined && allowedSkills.length > 0 ? new Set(allowedSkills) : undefined;
       for (const name of enabledSkills) {
         const sourceDirectory = join(source, name);
         const record = readInstallation(sourceDirectory);
-        if (allowedSet !== undefined
-          && !allowedSet.has(name)
-          && (record?.id === undefined || !allowedSet.has(record.id))
-          && (record?.name === undefined || !allowedSet.has(record.name))) {
-          continue;
-        }
         if (record?.source === "plugin") {
           const takeover = pluginSkillTakeoverPath(this.dataDir, agent.id, name);
           if (this.fileSystem.exists(takeover)) continue;

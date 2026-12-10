@@ -43,7 +43,6 @@ const mcpHeaderMapSchema = z.record(z.string(), z.string()).superRefine((headers
 });
 
 export const runtimeOverridesSchema: z.ZodType<TaskRuntimeOverrides> = z.object({
-  skills: z.array(nonEmptyTrimmedString).max(64).optional(),
   toolAllowlist: z.object({
     mcp: z.record(nonEmptyTrimmedString, z.array(nonEmptyTrimmedString).max(256)).optional()
   }).strict().optional(),
@@ -65,9 +64,6 @@ const sortRecord = <T>(record: Record<string, T>): Record<string, T> =>
 /** Produces a canonical, secret-safe fingerprint payload for request idempotency checks. */
 export const fingerprintRuntimeOverrides = (overrides: TaskRuntimeOverrides): Record<string, unknown> => {
   const result: Record<string, unknown> = {};
-  if (overrides.skills !== undefined) {
-    result.skills = [...overrides.skills].sort();
-  }
   if (overrides.toolAllowlist?.mcp !== undefined) {
     result.toolAllowlist = {
       mcp: Object.fromEntries(
