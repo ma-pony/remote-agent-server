@@ -34,7 +34,7 @@ export class RunMcpPreparer {
       const upstream: RuntimeMcpServer = baseUpstream.type === "http" && headerPatch !== undefined
         ? {
             ...baseUpstream,
-            headers: mergeHttpHeaders(baseUpstream.headers, headerPatch)
+            headers: mergeHttpHeaders(baseUpstream.name, baseUpstream.headers, headerPatch)
           }
         : baseUpstream;
       const overrideAllowedTools = context.toolAllowlistOverrides?.[baseUpstream.name];
@@ -68,16 +68,22 @@ export class RunMcpPreparer {
   }
 }
 
+/**
+ * Adds per-task MCP headers without replacing any header configured on the MCP server.
+ * Runtime overrides may only attenuate capabilities, so a caller must never swap configured credentials.
+ */
 const mergeHttpHeaders = (
+  serverName: string,
   existing: Array<{ name: string; value: string }>,
   overrides: Record<string, string>
 ): Array<{ name: string; value: string }> => {
   const merged = existing.map((entry) => ({ ...entry }));
+  const configured = new Set(existing.map((entry) => entry.name.toLowerCase()));
   for (const [name, value] of Object.entries(overrides)) {
-    const normalized = name.toLowerCase();
-    const index = merged.findIndex((entry) => entry.name.toLowerCase() === normalized);
-    if (index >= 0) merged[index] = { name, value };
-    else merged.push({ name, value });
+    if (configured.has(name.toLowerCase())) {
+      throw new RunMcpPreparationError(`MCP ${serverName} header override conflicts with configured header ${name}`);
+    }
+    merged.push({ name, value });
   }
   return merged;
 };

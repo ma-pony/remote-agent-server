@@ -129,7 +129,12 @@ const matchesJsonSchemaType = (value: unknown, expected: unknown): boolean => {
   }
 };
 
-const validateAgainstSchema = (value: unknown, schema: Record<string, unknown>): boolean => {
+/**
+ * Validates the supported JSON Schema subset: type, enum, required, properties, items,
+ * minimum/maximum and additionalProperties. With strict=true, object schemas that declare
+ * properties but omit additionalProperties are treated as closed (additionalProperties: false).
+ */
+const validateAgainstSchema = (value: unknown, schema: Record<string, unknown>, strict: boolean): boolean => {
   if (schema.type !== undefined && !matchesJsonSchemaType(value, schema.type)) return false;
   if (Array.isArray(schema.enum) && !schema.enum.includes(value)) return false;
   if (typeof value === "number") {
@@ -142,17 +147,25 @@ const validateAgainstSchema = (value: unknown, schema: Record<string, unknown>):
         if (typeof req === "string" && !(req in value)) return false;
       }
     }
-    if (isPlainObject(schema.properties)) {
-      for (const [key, propSchema] of Object.entries(schema.properties)) {
-        if (key in value && isPlainObject(propSchema) && !validateAgainstSchema(value[key], propSchema)) {
-          return false;
-        }
+    const properties = isPlainObject(schema.properties) ? schema.properties : undefined;
+    for (const [key, propValue] of Object.entries(value)) {
+      const propSchema = properties?.[key];
+      if (propSchema !== undefined) {
+        if (isPlainObject(propSchema) && !validateAgainstSchema(propValue, propSchema, strict)) return false;
+        continue;
+      }
+      const additional = schema.additionalProperties;
+      if (additional === false) return false;
+      if (isPlainObject(additional)) {
+        if (!validateAgainstSchema(propValue, additional, strict)) return false;
+      } else if (additional === undefined && strict && properties !== undefined) {
+        return false;
       }
     }
   }
   if (Array.isArray(value) && isPlainObject(schema.items)) {
     for (const element of value) {
-      if (!validateAgainstSchema(element, schema.items)) return false;
+      if (!validateAgainstSchema(element, schema.items, strict)) return false;
     }
   }
   return true;
@@ -178,7 +191,7 @@ export const extractStructuredOutput = (
   for (const candidate of candidates) {
     try {
       const parsed = JSON.parse(candidate) as unknown;
-      if (isPlainObject(parsed) && validateAgainstSchema(parsed, outputSchema.schema)) {
+      if (isPlainObject(parsed) && validateAgainstSchema(parsed, outputSchema.schema, outputSchema.strict === true)) {
         return parsed;
       }
     } catch {

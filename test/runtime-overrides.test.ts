@@ -98,6 +98,33 @@ describe("runtimeOverrides contract, narrowing & webhook projection", () => {
     expect(extractStructuredOutput(invalidReply, schema)).toBeUndefined();
   });
 
+  it("treats object schemas as closed under strict and honors explicit additionalProperties", () => {
+    const base = {
+      type: "object",
+      required: ["summary"],
+      properties: {
+        summary: { type: "string" },
+        target: { type: "object", properties: { project_key: { type: "string" } } }
+      }
+    };
+    const extraTopLevel = "```json\n{\"summary\":\"ok\",\"note\":\"extra\"}\n```";
+    const extraNested = "```json\n{\"summary\":\"ok\",\"target\":{\"project_key\":\"svc\",\"why\":\"x\"}}\n```";
+
+    // Non-strict schemas stay open unless additionalProperties is explicitly false.
+    expect(extractStructuredOutput(extraTopLevel, { name: "open", schema: base })).toEqual({ summary: "ok", note: "extra" });
+    expect(extractStructuredOutput(extraTopLevel, { name: "closed", schema: { ...base, additionalProperties: false } })).toBeUndefined();
+
+    // strict=true closes every object schema that declares properties, including nested ones.
+    expect(extractStructuredOutput(extraTopLevel, { name: "strict", strict: true, schema: base })).toBeUndefined();
+    expect(extractStructuredOutput(extraNested, { name: "strict", strict: true, schema: base })).toBeUndefined();
+    expect(extractStructuredOutput("```json\n{\"summary\":\"ok\"}\n```", { name: "strict", strict: true, schema: base })).toEqual({ summary: "ok" });
+
+    // An explicit additionalProperties schema validates extra keys even under strict.
+    const typedExtras = { ...base, additionalProperties: { type: "string" } };
+    expect(extractStructuredOutput(extraTopLevel, { name: "typed", strict: true, schema: typedExtras })).toEqual({ summary: "ok", note: "extra" });
+    expect(extractStructuredOutput("```json\n{\"summary\":\"ok\",\"n\":1}\n```", { name: "typed", strict: true, schema: typedExtras })).toBeUndefined();
+  });
+
   it("merges per-run HTTP mcpHeaders and only narrows toolAllowlist without widening", async () => {
     const { db, seed } = createTestDatabase();
     const dataDir = mkdtempSync(join(tmpdir(), "remote-agent-mcp-override-"));
@@ -152,6 +179,38 @@ describe("runtimeOverrides contract, narrowing & webhook projection", () => {
       { name: "X-Ticket-Lease", value: "lease-abc" }
     ]);
     expect(prepared[0]?.usageIdentity?.tools).toEqual(["tool_read"]);
+  });
+
+  it("fails closed when a per-task MCP header would replace a configured server header", async () => {
+    const { db, seed } = createTestDatabase();
+    const dataDir = mkdtempSync(join(tmpdir(), "remote-agent-mcp-override-conflict-"));
+    cleanups.push(() => {
+      db.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    });
+
+    const secrets = SecretStore.open({ dataDir });
+    const manager = new McpManager({ db, secrets });
+    manager.createServer(seed.agent.id, {
+      name: "work-mcp",
+      transport: "http",
+      url: "https://mcp.example.test/rpc",
+      headers: [{ name: "Authorization", source: "fixed", value: "Bearer configured", secret: true }],
+      enabled: true,
+      checkTimeoutSeconds: 10
+    });
+    const checker: McpChecker = { check: vi.fn(async () => ({ status: "passed" as const, toolCount: 0, message: "ok", tools: [] })) };
+    const preparer = new RunMcpPreparer({ manager, checker });
+
+    await expect(Promise.resolve().then(() => preparer.prepare({
+      agentId: seed.agent.id,
+      sessionId: seed.session().id,
+      runId: 1,
+      workspacePath: join(dataDir, "ws"),
+      browserProfilePath: join(dataDir, "browser"),
+      mcpHeaderOverrides: { "work-mcp": { authorization: "Bearer attacker" } }
+    }))).rejects.toThrow(/conflicts with configured header authorization/);
+    expect(checker.check).not.toHaveBeenCalled();
   });
 
   it("persists encrypted runtimeOverrides and emits stopReason, usage, and structuredOutput in webhook payload", async () => {

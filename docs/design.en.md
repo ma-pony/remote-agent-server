@@ -170,6 +170,8 @@ An active run keeps the model and concurrency slot resolved at startup and ignor
 
 Tasks sharing one conversation run serially, protecting the shared workspace and provider context from concurrent modification.
 
+A task may carry `runtimeOverrides` that apply to its run only. They are persisted encrypted in `integration_tasks.encrypted_runtime_overrides`, so a run resumed after restart keeps them, and they join idempotency checks through a secret-safe fingerprint (`mcpHeaders` contribute value digests and `outputSchema` a schema digest). `RunExecutor` applies them at execution: the timeout is the smaller of the override and the service setting; `maxSteps` counts distinct `toolCallId`s and aborts the run with `run_max_steps_exceeded` when exceeded; `RunMcpPreparer` intersects `toolAllowlist` with the agent's configured allowlist and only appends headers that an HTTP MCP server does not already configure, failing MCP preflight on a conflict rather than replacing configured credentials. When the run finishes, `IntegrationProjection` extracts a structured result from the final output using the declared `outputSchema` (a JSON Schema subset; under `strict`, objects without `additionalProperties` are closed) and stores it on the task with `stopReason` and `usage`, which terminal webhooks then deliver. Validation failure is recorded as `invalid_structured_output` without changing the task status.
+
 The Webhook delivery list builds its `latest` summary from the current endpoint's selected subscription page (20 by default). A covering index on `webhook_deliveries(subscription_id, created_at DESC, id DESC)` locates one delivery per subscription before a primary-key lookup loads its details. Subscriptions without deliveries are omitted; history filters and pagination do not affect the summary. This avoids a correlated lookup and sort for every historical delivery, which can block the event loop through synchronous SQLite execution. Startup migration creates the index idempotently for both new and existing databases.
 
 ### 6.4 Native webhook admission
@@ -406,6 +408,8 @@ Runtime and HTTP capture share a bounded literal shell parser for structured arg
 ## 10. Security boundary
 
 Management routes use one global `API_TOKEN`. The general Task API uses a separate endpoint token whose hash is stored by the server. Native webhook receivers use independently encrypted per-endpoint secrets for GitHub HMAC-SHA256 or GitLab Signing token / legacy `X-Gitlab-Token` verification. Outgoing webhook subscriptions each have a separate HMAC-SHA256 signing secret.
+
+Per-task `runtimeOverrides` can only narrow capabilities: tool lists are intersected, MCP headers can be added but never replace configured credentials, hop-by-hop and proxy headers are rejected, and timeouts can only shrink.
 
 Agents run with the operating-system permissions of the service user. They can execute commands, modify their workspace, call MCP tools, and reach files and networks available to that user. `approve-all` is a provider interaction policy and provides no sandbox boundary. Production deployments use a dedicated unprivileged user, trusted repositories and MCP servers, plus a trusted network or TLS reverse proxy.
 

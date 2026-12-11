@@ -668,6 +668,35 @@ Add optional `attachments` to an HTTP integration request:
 
 The JSON message envelope excluding `attachments` remains limited to 1 MiB, including text and parameters.
 
+#### Per-task runtime overrides (`runtimeOverrides`)
+
+A Task may carry optional `runtimeOverrides`. They apply to that Run only, never modify the agent or endpoint configuration, and do not carry over to later Tasks with the same `conversationKey`. Overrides can only narrow capabilities:
+
+```json
+{
+  "requestId": "ticket-1332-event-3",
+  "conversationKey": "ticket-1332",
+  "message": "Continue under the ticket protocol.",
+  "runtimeOverrides": {
+    "toolAllowlist": { "mcp": { "work-mcp": ["ticket_get", "ticket_finalize"] } },
+    "mcpHeaders": { "work-mcp": { "X-Ticket-Lease": "<one-time lease>" } },
+    "execution": { "timeoutSeconds": 300, "maxSteps": 20 },
+    "outputSchema": {
+      "name": "triage_verdict_v1",
+      "strict": false,
+      "schema": { "type": "object", "required": ["summary"], "properties": { "summary": { "type": "string" } } }
+    }
+  }
+}
+```
+
+- `toolAllowlist.mcp` narrows visible tools per MCP server name. It intersects with a configured allowlist, or becomes the allowlist when none is configured. Unlisted servers keep their configuration.
+- `mcpHeaders` adds request headers to HTTP MCP servers by server name, typically to pass a one-time execution lease. It may only add headers the server does not already configure. A name that matches a configured header (case-insensitively) fails the Run during MCP preflight (`stopReason: mcp_error`) instead of replacing the configured credential. Hop-by-hop and proxy headers such as `Host`, `Content-Length`, `Connection`, `Proxy-*`, and `X-Forwarded-*` are rejected, and values must not contain control characters. Header values are stored encrypted and never appear in Task queries, webhooks, or logs.
+- `execution.timeoutSeconds` accepts 10 to 86400 seconds; the effective timeout is the smaller of this value and the service setting.
+- `execution.maxSteps` accepts 1 to 500 and counts distinct tool calls in the Run (deduplicated by `toolCallId`). Exceeding it stops the Run; the Task ends `failed` with `stopReason` `max_steps`.
+- `outputSchema` asks the agent to end with one JSON object matching the JSON Schema (the last ```json block is preferred). The service implements a JSON Schema subset: `type`, `enum`, `required`, `properties`, `items`, `minimum`, `maximum`, and `additionalProperties` (`false` or a sub-schema). With `strict: true`, object schemas that declare `properties` without `additionalProperties` are closed, so extra fields fail validation; with `strict` false or omitted, objects stay open. A valid object is returned on `task.succeeded` as `result.structuredOutput`. Otherwise the Task still ends `succeeded`, with `stopReason` `invalid_structured_output` and no `structuredOutput`.
+- `runtimeOverrides` participate in idempotency checks (`mcpHeaders` compare value digests only); reusing a `requestId` with different overrides returns `409 idempotency_conflict`. Unknown or out-of-range fields return `400 invalid_request`.
+
 ### 3. Query the task until completion
 
 ```bash
@@ -825,6 +854,13 @@ Supported subscription events:
 - `task.queued`, `task.started`, `task.succeeded`, `task.failed`, `task.cancelled`
 - `message.user.received`, `message.agent.reply`, `message.system.notice`
 - `tool.started`, `tool.completed`, `tool.failed`
+
+On `task.succeeded`, `task.failed`, and `task.cancelled`, the `task` object also contains:
+
+- `stopReason`: why the Run ended. `completed`, `invalid_structured_output` (an `outputSchema` was declared but the final reply failed validation; the Task still ends `succeeded`), `cancelled`, `timeout`, `max_steps`, `mcp_error` (MCP preflight failed), `agent_disabled`, `server_restarted`, `upstream_*` (upstream gateway errors), or `runtime_error` (other runtime errors).
+- `usage`: optional `inputTokens`, `outputTokens`, `totalTokens`, and `durationMs`.
+
+When an `outputSchema` was declared and validation passed, `task.succeeded` also carries a top-level `result.structuredOutput`.
 
 ### 7. Continue or end a conversation
 
