@@ -746,9 +746,12 @@ export const migrate = (
       message TEXT NOT NULL,
       effective_prompt TEXT NOT NULL,
       encrypted_parameters TEXT,
+      encrypted_runtime_overrides TEXT,
       status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')),
       result TEXT,
       error TEXT,
+      stop_reason TEXT,
+      structured_output_json TEXT,
       event_sequence INTEGER NOT NULL DEFAULT 0,
       event_sequences_json TEXT NOT NULL DEFAULT '{}',
       event_dispatch_orders_json TEXT NOT NULL DEFAULT '{}',
@@ -988,6 +991,15 @@ export const migrate = (
   }
   if (!hasColumn("integration_tasks", "public_notice_event_seq")) {
     db.exec("ALTER TABLE integration_tasks ADD COLUMN public_notice_event_seq INTEGER");
+  }
+  if (!hasColumn("integration_tasks", "encrypted_runtime_overrides")) {
+    db.exec("ALTER TABLE integration_tasks ADD COLUMN encrypted_runtime_overrides TEXT");
+  }
+  if (!hasColumn("integration_tasks", "stop_reason")) {
+    db.exec("ALTER TABLE integration_tasks ADD COLUMN stop_reason TEXT");
+  }
+  if (!hasColumn("integration_tasks", "structured_output_json")) {
+    db.exec("ALTER TABLE integration_tasks ADD COLUMN structured_output_json TEXT");
   }
   for (const column of [
     "input_tokens",

@@ -48,17 +48,33 @@ const validEndpoint = (value: unknown, endpointId: number): boolean => {
     && nonEmptyString(endpoint.slug);
 };
 
+const validTaskUsage = (value: unknown): boolean => {
+  const usage = record(value);
+  if (usage === undefined) return false;
+  const allowedKeys = ["steps", "inputTokens", "outputTokens", "totalTokens", "durationMs"];
+  return Object.keys(usage).every((key) => allowedKeys.includes(key) && typeof usage[key] === "number" && Number.isFinite(usage[key]));
+};
+
 const validTask = (value: unknown): boolean => {
   const task = record(value);
   return task !== undefined
-    && hasExactKeys(task, ["id", "requestId", "conversationKey", "sessionId", "runId", "status"])
+    && hasExactKeys(task, ["id", "requestId", "conversationKey", "sessionId", "runId", "status"], ["stopReason", "usage"])
     && positiveInteger(task.id)
     && nonEmptyString(task.requestId)
     && nullableString(task.conversationKey)
     && positiveInteger(task.sessionId)
     && nullablePositiveInteger(task.runId)
     && typeof task.status === "string"
-    && taskStatuses.has(task.status);
+    && taskStatuses.has(task.status)
+    && (task.stopReason === undefined || nonEmptyString(task.stopReason))
+    && (task.usage === undefined || validTaskUsage(task.usage));
+};
+
+const validTaskResult = (value: unknown): boolean => {
+  const result = record(value);
+  return result !== undefined
+    && hasExactKeys(result, ["structuredOutput"])
+    && record(result.structuredOutput) !== undefined;
 };
 
 const validMessage = (value: unknown, role: "user" | "agent"): boolean => {
@@ -119,6 +135,10 @@ export const isCurrentWebhookPayload = (
       && validNotice(payload.notice);
   }
   if (!validTask(payload.task)) return false;
+  if (expected.eventType === "task.succeeded") {
+    return hasExactKeys(payload, baseKeys, ["result"])
+      && (payload.result === undefined || validTaskResult(payload.result));
+  }
   if (expected.eventType === "task.failed") {
     return hasExactKeys(payload, baseKeys, ["notice"])
       && (payload.notice === undefined || validNotice(payload.notice));

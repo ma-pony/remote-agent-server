@@ -29,7 +29,21 @@ export class RunMcpPreparer {
     this.dependencies.observer?.revokeSession(context.sessionId, observer ? new Set(resolved.map((item) => item.id)) : new Set());
     if (resolved.length === 0) return [];
     return Promise.all(resolved.map(async (item) => {
-      const { allowedTools, ...upstream } = item.server;
+      const { allowedTools: configuredAllowedTools, ...baseUpstream } = item.server;
+      const headerPatch = context.mcpHeaderOverrides?.[baseUpstream.name];
+      const upstream: RuntimeMcpServer = baseUpstream.type === "http" && headerPatch !== undefined
+        ? {
+            ...baseUpstream,
+            headers: mergeHttpHeaders(baseUpstream.name, baseUpstream.headers, headerPatch)
+          }
+        : baseUpstream;
+      const overrideAllowedTools = context.toolAllowlistOverrides?.[baseUpstream.name];
+      // Runtime overrides may only narrow the configured allowlist, never widen it.
+      const allowedTools = overrideAllowedTools === undefined
+        ? configuredAllowedTools
+        : configuredAllowedTools === undefined
+          ? [...new Set(overrideAllowedTools)]
+          : configuredAllowedTools.filter((name) => overrideAllowedTools.includes(name));
       const result = await this.dependencies.checker.check(upstream, item.checkTimeoutMs);
       this.dependencies.manager.recordCheckResult(item.id, result);
       const startupTimeoutSeconds = Math.max(1, Math.ceil(item.checkTimeoutMs / 1000));
@@ -53,3 +67,23 @@ export class RunMcpPreparer {
     });
   }
 }
+
+/**
+ * Adds per-task MCP headers without replacing any header configured on the MCP server.
+ * Runtime overrides may only attenuate capabilities, so a caller must never swap configured credentials.
+ */
+const mergeHttpHeaders = (
+  serverName: string,
+  existing: Array<{ name: string; value: string }>,
+  overrides: Record<string, string>
+): Array<{ name: string; value: string }> => {
+  const merged = existing.map((entry) => ({ ...entry }));
+  const configured = new Set(existing.map((entry) => entry.name.toLowerCase()));
+  for (const [name, value] of Object.entries(overrides)) {
+    if (configured.has(name.toLowerCase())) {
+      throw new RunMcpPreparationError(`MCP ${serverName} header override conflicts with configured header ${name}`);
+    }
+    merged.push({ name, value });
+  }
+  return merged;
+};

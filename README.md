@@ -676,6 +676,35 @@ HTTP 接入 API 在原请求上增加可选的 `attachments`：
 
 文字与参数的 JSON 内容（不含 `attachments`）仍限制为 1 MiB，附件不会扩大纯文本的持久化上限。
 
+#### 任务级运行覆盖（runtimeOverrides）
+
+提交 Task 时可附带可选的 `runtimeOverrides`，只对本次 Run 生效，不修改 Agent 或端点配置，也不会带入同一 `conversationKey` 的后续 Task。覆盖只能收窄能力，不能扩大：
+
+```json
+{
+  "requestId": "ticket-1332-event-3",
+  "conversationKey": "ticket-1332",
+  "message": "按工单协议继续处理。",
+  "runtimeOverrides": {
+    "toolAllowlist": { "mcp": { "work-mcp": ["ticket_get", "ticket_finalize"] } },
+    "mcpHeaders": { "work-mcp": { "X-Ticket-Lease": "<一次性租约>" } },
+    "execution": { "timeoutSeconds": 300, "maxSteps": 20 },
+    "outputSchema": {
+      "name": "triage_verdict_v1",
+      "strict": false,
+      "schema": { "type": "object", "required": ["summary"], "properties": { "summary": { "type": "string" } } }
+    }
+  }
+}
+```
+
+- `toolAllowlist.mcp`：按 MCP 服务器名称收窄可见工具。服务器已配置允许列表时取交集；未配置时以此列表为准。未列出的服务器保持原配置。
+- `mcpHeaders`：按 MCP 服务器名称为 HTTP 类型的 MCP 追加请求头，典型用途是传递一次性执行租约。只能新增服务器尚未配置的头；与已配置头同名（不区分大小写）时，本次 Run 在 MCP 预检阶段失败（`stopReason: mcp_error`），不会替换已配置的凭据。`Host`、`Content-Length`、`Connection`、`Proxy-*`、`X-Forwarded-*` 等逐跳或代理头直接拒绝，值不能包含控制字符。头的值加密保存，不出现在 Task 查询、Webhook 或日志中。
+- `execution.timeoutSeconds`：10 到 86400 秒，实际超时取它与服务配置中的较小值。
+- `execution.maxSteps`：1 到 500，统计本次 Run 中不同的工具调用次数（按 `toolCallId` 去重），超过后终止 Run，Task 以 `failed` 结束，`stopReason` 为 `max_steps`。
+- `outputSchema`：要求 Agent 在最终回复中给出一个匹配 JSON Schema 的 JSON 对象（优先取最后一个 ```json 代码块）。服务实现的是 JSON Schema 子集：`type`、`enum`、`required`、`properties`、`items`、`minimum`、`maximum`、`additionalProperties`（`false` 或子 Schema）。`strict: true` 时，声明了 `properties` 却未写 `additionalProperties` 的对象一律按封闭处理，多余字段即校验失败；`strict` 为 `false` 或省略时对象保持开放。校验通过的对象随 `task.succeeded` 以 `result.structuredOutput` 回传；未通过时 Task 仍为 `succeeded`，但 `stopReason` 为 `invalid_structured_output` 且不含 `structuredOutput`。
+- `runtimeOverrides` 参与幂等校验（`mcpHeaders` 只比较值的摘要）；同一 `requestId` 携带不同覆盖返回 `409 idempotency_conflict`。字段未知或越界返回 `400 invalid_request`。
+
 ### 3. 查询 Task 直到完成
 
 ```bash
@@ -833,6 +862,13 @@ const valid = actual.length === expected.length
 - `task.queued`、`task.started`、`task.succeeded`、`task.failed`、`task.cancelled`
 - `message.user.received`、`message.agent.reply`、`message.system.notice`
 - `tool.started`、`tool.completed`、`tool.failed`
+
+`task.succeeded`、`task.failed`、`task.cancelled` 的 `task` 对象额外包含：
+
+- `stopReason`：结束原因。`completed`（正常完成）、`invalid_structured_output`（声明了 `outputSchema` 但最终回复未通过校验，Task 仍为 `succeeded`）、`cancelled`、`timeout`、`max_steps`、`mcp_error`（MCP 预检失败）、`agent_disabled`、`server_restarted`、`upstream_*`（上游网关错误）、`runtime_error`（其他运行错误）。
+- `usage`：可选的 `inputTokens`、`outputTokens`、`totalTokens`、`durationMs`。
+
+声明了 `outputSchema` 且校验通过时，`task.succeeded` 额外携带顶层 `result.structuredOutput`。
 
 ### 7. 继续或结束多轮会话
 

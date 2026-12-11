@@ -61,9 +61,12 @@ type TaskRow = {
   message: string;
   effective_prompt: string;
   encrypted_parameters: string | null;
+  encrypted_runtime_overrides: string | null;
   status: IntegrationTaskStatus;
   result: string | null;
   error: string | null;
+  stop_reason: string | null;
+  structured_output_json: string | null;
   event_sequence: number;
   event_sequences_json: string;
   event_dispatch_orders_json: string;
@@ -183,6 +186,7 @@ export type CreateIntegrationTaskInput = {
   message: string;
   effectivePrompt: string;
   encryptedParameters: string | null;
+  encryptedRuntimeOverrides?: string | null;
 };
 
 export type CreateWebhookSubscriptionInput = {
@@ -277,9 +281,12 @@ const toTask = (row: TaskRow): IntegrationTask => ({
   message: row.message,
   effectivePrompt: row.effective_prompt,
   encryptedParameters: row.encrypted_parameters,
+  encryptedRuntimeOverrides: row.encrypted_runtime_overrides,
   status: row.status,
   result: row.result,
   error: row.error,
+  stopReason: row.stop_reason,
+  structuredOutputJson: row.structured_output_json,
   eventSequence: row.event_sequence,
   publicNoticeCode: row.public_notice_code,
   publicNoticeMessage: row.public_notice_message,
@@ -834,12 +841,14 @@ export class IntegrationStore {
 
   finishTaskInTransaction(
     run: Run,
-    notice?: { code: string; message: string; eventSeq: number | null }
+    notice?: { code: string; message: string; eventSeq: number | null },
+    metadata?: { stopReason?: string | null; structuredOutputJson?: string | null }
   ): IntegrationTask | undefined {
     const result = this.db.prepare(`
       UPDATE integration_tasks
       SET status = ?, result = ?, error = ?, finished_at = ?,
-          public_notice_code = ?, public_notice_message = ?, public_notice_event_seq = ?
+          public_notice_code = ?, public_notice_message = ?, public_notice_event_seq = ?,
+          stop_reason = ?, structured_output_json = ?
       WHERE run_id = ? AND status IN ('queued', 'running')
     `).run(
       run.status,
@@ -849,6 +858,8 @@ export class IntegrationStore {
       notice?.code ?? null,
       notice?.message ?? null,
       notice?.eventSeq ?? null,
+      metadata?.stopReason ?? null,
+      metadata?.structuredOutputJson ?? null,
       run.id
     );
     return result.changes === 0 ? undefined : this.getTaskByRun(run.id);
@@ -952,11 +963,11 @@ export class IntegrationStore {
     const id = insertedId(this.db.prepare(`
       INSERT INTO integration_tasks
         (endpoint_id, conversation_id, session_id, run_id, request_id, request_fingerprint, message, effective_prompt,
-         encrypted_parameters, status, result, error, event_sequence, created_at, started_at, finished_at)
-      VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, 'queued', NULL, NULL, 0, ?, NULL, NULL)
+         encrypted_parameters, encrypted_runtime_overrides, status, result, error, event_sequence, created_at, started_at, finished_at)
+      VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 'queued', NULL, NULL, 0, ?, NULL, NULL)
     `).run(
       input.endpointId, input.conversationId, input.sessionId, input.requestId, input.requestFingerprint,
-      input.message, input.effectivePrompt, input.encryptedParameters, now
+      input.message, input.effectivePrompt, input.encryptedParameters, input.encryptedRuntimeOverrides ?? null, now
     ));
     this.attachments.insert(input.sessionId, { taskId: id }, input.attachments);
     return this.toTask(this.taskRow(id)!);
@@ -1472,22 +1483,36 @@ export class IntegrationStore {
         : input.eventType.startsWith("task.")
           ? input.eventType.slice("task.".length)
           : task.status;
+    const taskPayload: Record<string, unknown> = {
+      id: task.id,
+      requestId: task.request_id,
+      conversationKey,
+      sessionId: task.session_id,
+      runId: task.run_id,
+      status: publicTaskStatus
+    };
+    if (input.eventType === "task.succeeded" || input.eventType === "task.failed" || input.eventType === "task.cancelled") {
+      if (typeof input.payload.stopReason === "string" && input.payload.stopReason.length > 0) {
+        taskPayload.stopReason = input.payload.stopReason;
+      }
+      if (typeof input.payload.usage === "object" && input.payload.usage !== null && !Array.isArray(input.payload.usage)) {
+        taskPayload.usage = input.payload.usage;
+      }
+    }
     const payload: Record<string, unknown> = {
       eventId,
       eventType: input.eventType,
       sequence,
       occurredAt,
       endpoint: { id: endpoint.id, slug: endpoint.slug },
-      task: {
-        id: task.id,
-        requestId: task.request_id,
-        conversationKey,
-        sessionId: task.session_id,
-        runId: task.run_id,
-        status: publicTaskStatus
-      }
+      task: taskPayload
     };
-    if (input.eventType === "message.user.received" || input.eventType === "message.agent.reply") {
+    if (input.eventType === "task.succeeded") {
+      const structuredOutput = input.payload.structuredOutput;
+      if (typeof structuredOutput === "object" && structuredOutput !== null && !Array.isArray(structuredOutput)) {
+        payload.result = { structuredOutput };
+      }
+    } else if (input.eventType === "message.user.received" || input.eventType === "message.agent.reply") {
       payload.message = {
         role: input.eventType === "message.agent.reply" ? "agent" : "user",
         content: typeof input.payload.message === "string" ? input.payload.message : "",

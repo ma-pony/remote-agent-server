@@ -24,13 +24,15 @@ import {
   toPublicIntegrationEvent,
   type PublicIntegrationEvent
 } from "./public-integration-event.js";
+import { runtimeOverridesSchema } from "./runtime-overrides.js";
 
 const submitTaskSchema = z.object({
   requestId: z.string().refine((value) => value.trim() !== ""),
   conversationKey: z.string().refine((value) => value.trim() !== "").optional(),
   message: z.string().default(""),
   attachments: attachmentsSchema.optional(),
-  parameters: z.record(z.string(), z.string()).default({})
+  parameters: z.record(z.string(), z.string()).default({}),
+  runtimeOverrides: runtimeOverridesSchema.optional()
 }).strict().refine((value) => hasMessageContent(value.message, value.attachments)).superRefine(validateMessageEnvelope);
 const eventQuerySchema = z.object({
   afterSeq: z.coerce.number().int().nonnegative().default(0)

@@ -1,5 +1,25 @@
 import type { WebhookFilter } from "./webhook-filter.js";
 
+export type TaskOutputSchema = {
+  name: string;
+  strict?: boolean;
+  schema: Record<string, unknown>;
+};
+
+export type TaskExecutionOverrides = {
+  timeoutSeconds?: number;
+  maxSteps?: number;
+};
+
+export type TaskRuntimeOverrides = {
+  toolAllowlist?: {
+    mcp?: Record<string, string[]>;
+  };
+  mcpHeaders?: Record<string, Record<string, string>>;
+  execution?: TaskExecutionOverrides;
+  outputSchema?: TaskOutputSchema;
+};
+
 export type IntegrationTaskStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 export type IntegrationConversationStatus = "active" | "ended";
 export type WebhookDeliveryStatus = "pending" | "delivering" | "succeeded" | "failed";
@@ -133,9 +153,12 @@ export type IntegrationTask = {
   message: string;
   effectivePrompt: string;
   encryptedParameters: string | null;
+  encryptedRuntimeOverrides: string | null;
   status: IntegrationTaskStatus;
   result: string | null;
   error: string | null;
+  stopReason: string | null;
+  structuredOutputJson: string | null;
   eventSequence: number;
   publicNoticeCode: string | null;
   publicNoticeMessage: string | null;
@@ -152,6 +175,7 @@ export type ExternalIntegrationTask = {
   sessionId: number;
   runId: number | null;
   status: IntegrationTaskStatus;
+  stopReason?: string | null;
 };
 
 export type WebhookSubscription = {

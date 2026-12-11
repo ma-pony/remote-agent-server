@@ -170,6 +170,8 @@ Agent 的 `modelPolicy` 有三种格式：
 
 相同 Conversation 的 Task 严格串行，避免多个 Run 并发修改同一个 Workspace 或 Provider 上下文。
 
+Task 可携带只对本次 Run 生效的 `runtimeOverrides`，持久化在 `integration_tasks.encrypted_runtime_overrides`（加密，重启后 Run 仍按原覆盖执行），并以去敏指纹（`mcpHeaders` 只取值摘要、`outputSchema` 只取 Schema 摘要）参与幂等校验。执行时 `RunExecutor` 读取覆盖：超时取覆盖值与服务配置的较小值；`maxSteps` 按不同 `toolCallId` 计数，超限中止 Run 并记 `run_max_steps_exceeded`；`RunMcpPreparer` 将 `toolAllowlist` 与 Agent 已配置的允许列表取交集，并只为 HTTP MCP 追加未配置过的请求头，与已配置头冲突时以 MCP 预检失败结束，不覆盖已配置凭据。Run 结束时 `IntegrationProjection` 按声明的 `outputSchema`（支持 JSON Schema 子集，`strict` 时未声明 `additionalProperties` 的对象视为封闭）从最终输出提取结构化结果，与 `stopReason`、`usage` 一起写入 Task，并随终态 Webhook 投递；校验失败记为 `invalid_structured_output`，Task 状态不变。
+
 Webhook 投递列表的 `latest` 摘要从当前端点的当前订阅页出发，利用 `webhook_deliveries(subscription_id, created_at DESC, id DESC)` 覆盖索引为每个订阅定位一条记录，再按主键读取详情。无投递的订阅不返回摘要，列表筛选和分页不影响摘要。避免从历史投递逐行执行相关子查询和排序，防止同步 SQLite 查询长时间占用事件循环。启动迁移为新库和旧库幂等创建此索引。
 
 ### 6.4 原生 Webhook 入库
@@ -402,6 +404,8 @@ Usage 明细保留由 `UsageDetailRetention` 复用独立清理调度，默认 7
 ## 10. 安全边界
 
 管理 API 使用全局 `API_TOKEN`。通用 Task API 使用独立 Endpoint Token，服务端只保存哈希。原生 Webhook 入口使用每端点加密保存的独立 Secret，校验 GitHub HMAC-SHA256，或 GitLab 的 `whsec_` 签名 Token / 旧式 `X-Gitlab-Token`。出站 Webhook 订阅另有独立签名密钥和 HMAC-SHA256。
+
+Task 级 `runtimeOverrides` 只能收窄能力：工具列表只取交集，MCP 请求头只能新增、不能替换已配置的凭据，逐跳和代理类请求头直接拒绝，超时只能缩短。
 
 Agent 运行在服务操作系统用户权限下，可以执行命令、修改 Workspace、调用 MCP 和访问该用户能够访问的网络与文件。`approve-all` 是 Provider 交互策略，不是安全沙箱。生产部署必须使用专用无特权用户、可信仓库和 MCP，并把服务放在可信网络或 TLS 反向代理后。
 
