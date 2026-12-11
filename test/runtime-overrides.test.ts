@@ -12,10 +12,6 @@ import {
   runtimeOverridesSchema
 } from "../src/integrations/runtime-overrides.js";
 import { isCurrentWebhookPayload } from "../src/integrations/webhook-contract.js";
-import type { McpChecker } from "../src/mcp/mcp-checker.js";
-import { McpManager } from "../src/mcp/mcp-manager.js";
-import { RunMcpPreparer } from "../src/mcp/run-mcp-preparer.js";
-import { SecretStore } from "../src/mcp/secret-store.js";
 import type { WorkspaceManager } from "../src/workspaces/workspace-manager.js";
 import { createFakeRuntime, createTestDatabase } from "./helpers.js";
 
@@ -27,11 +23,9 @@ afterEach(async () => {
   }
 });
 
-describe("runtimeOverrides contract, narrowing & webhook projection", () => {
-  it("validates runtimeOverrides and rejects forbidden MCP headers or control characters", () => {
+describe("runtimeOverrides contract, execution caps & webhook projection", () => {
+  it("validates runtimeOverrides (execution + outputSchema) and rejects unknown fields", () => {
     const valid = runtimeOverridesSchema.safeParse({
-      toolAllowlist: { mcp: { "ops-mcp": ["read_alert", "submit_verdict"] } },
-      mcpHeaders: { "ops-mcp": { "X-Execution-Lease": "lease-token-123" } },
       execution: { timeoutSeconds: 120, maxSteps: 20 },
       outputSchema: {
         name: "triage_verdict_v1",
@@ -53,24 +47,19 @@ describe("runtimeOverrides contract, narrowing & webhook projection", () => {
     }).success).toBe(false);
 
     expect(runtimeOverridesSchema.safeParse({
+      mcpHeaders: { "ops-mcp": { "X-Ticket-Lease": "lease-123" } }
+    }).success).toBe(false);
+
+    expect(runtimeOverridesSchema.safeParse({
+      toolAllowlist: { mcp: { "ops-mcp": ["read_alert"] } }
+    }).success).toBe(false);
+
+    expect(runtimeOverridesSchema.safeParse({
       execution: { modelProfile: "fast" }
     }).success).toBe(false);
 
-    expect(runtimeOverridesSchema.safeParse({
-      mcpHeaders: { "ops-mcp": { Host: "evil.example" } }
-    }).success).toBe(false);
-
-    expect(runtimeOverridesSchema.safeParse({
-      mcpHeaders: { "ops-mcp": { "X-Forwarded-For": "127.0.0.1" } }
-    }).success).toBe(false);
-
-    expect(runtimeOverridesSchema.safeParse({
-      mcpHeaders: { "ops-mcp": { "X-Custom": "bad\r\nvalue" } }
-    }).success).toBe(false);
-
-    const fp1 = fingerprintRuntimeOverrides({ mcpHeaders: { "ops-mcp": { "X-Lease": "secret-a" } } });
-    const fp2 = fingerprintRuntimeOverrides({ mcpHeaders: { "ops-mcp": { "X-Lease": "secret-b" } } });
-    expect(JSON.stringify(fp1)).not.toContain("secret-a");
+    const fp1 = fingerprintRuntimeOverrides({ execution: { timeoutSeconds: 60 }, outputSchema: { name: "a", schema: { type: "object" } } });
+    const fp2 = fingerprintRuntimeOverrides({ execution: { timeoutSeconds: 120 }, outputSchema: { name: "a", schema: { type: "object" } } });
     expect(fp1).not.toEqual(fp2);
   });
 
@@ -123,94 +112,6 @@ describe("runtimeOverrides contract, narrowing & webhook projection", () => {
     const typedExtras = { ...base, additionalProperties: { type: "string" } };
     expect(extractStructuredOutput(extraTopLevel, { name: "typed", strict: true, schema: typedExtras })).toEqual({ summary: "ok", note: "extra" });
     expect(extractStructuredOutput("```json\n{\"summary\":\"ok\",\"n\":1}\n```", { name: "typed", strict: true, schema: typedExtras })).toBeUndefined();
-  });
-
-  it("merges per-run HTTP mcpHeaders and only narrows toolAllowlist without widening", async () => {
-    const { db, seed } = createTestDatabase();
-    const dataDir = mkdtempSync(join(tmpdir(), "remote-agent-mcp-override-"));
-    cleanups.push(() => {
-      db.close();
-      rmSync(dataDir, { recursive: true, force: true });
-    });
-
-    const secrets = SecretStore.open({ dataDir });
-    const manager = new McpManager({ db, secrets });
-    const server = manager.createServer(seed.agent.id, {
-      name: "work-mcp",
-      transport: "http",
-      url: "https://mcp.example.test/rpc",
-      headers: [{ name: "X-Api-Key", source: "fixed", value: "agent-key", secret: true }],
-      enabled: true,
-      checkTimeoutSeconds: 10
-    });
-    manager.setAllowedTools(seed.agent.id, server.id, ["tool_read", "tool_write"]);
-
-    const checkedServers: Array<{ headers?: Array<{ name: string; value: string }> }> = [];
-    const checker: McpChecker = {
-      check: vi.fn(async (upstream) => {
-        if (upstream.type === "http") checkedServers.push({ headers: upstream.headers });
-        return {
-          status: "passed" as const,
-          toolCount: 3,
-          message: "ok",
-          tools: [
-            { name: "tool_read", description: "read" },
-            { name: "tool_write", description: "write" },
-            { name: "tool_admin", description: "admin" }
-          ]
-        };
-      })
-    };
-    const preparer = new RunMcpPreparer({ manager, checker });
-    const sessionId = seed.session().id;
-    const prepared = await preparer.prepare({
-      agentId: seed.agent.id,
-      sessionId,
-      runId: 1,
-      workspacePath: join(dataDir, "ws"),
-      browserProfilePath: join(dataDir, "browser"),
-      mcpHeaderOverrides: { "work-mcp": { "X-Ticket-Lease": "lease-abc" } },
-      // Attempts to widen with tool_admin; must be intersected with configured [tool_read, tool_write] -> [tool_read].
-      toolAllowlistOverrides: { "work-mcp": ["tool_read", "tool_admin"] }
-    });
-
-    expect(checkedServers[0]?.headers).toEqual([
-      { name: "X-Api-Key", value: "agent-key" },
-      { name: "X-Ticket-Lease", value: "lease-abc" }
-    ]);
-    expect(prepared[0]?.usageIdentity?.tools).toEqual(["tool_read"]);
-  });
-
-  it("fails closed when a per-task MCP header would replace a configured server header", async () => {
-    const { db, seed } = createTestDatabase();
-    const dataDir = mkdtempSync(join(tmpdir(), "remote-agent-mcp-override-conflict-"));
-    cleanups.push(() => {
-      db.close();
-      rmSync(dataDir, { recursive: true, force: true });
-    });
-
-    const secrets = SecretStore.open({ dataDir });
-    const manager = new McpManager({ db, secrets });
-    manager.createServer(seed.agent.id, {
-      name: "work-mcp",
-      transport: "http",
-      url: "https://mcp.example.test/rpc",
-      headers: [{ name: "Authorization", source: "fixed", value: "Bearer configured", secret: true }],
-      enabled: true,
-      checkTimeoutSeconds: 10
-    });
-    const checker: McpChecker = { check: vi.fn(async () => ({ status: "passed" as const, toolCount: 0, message: "ok", tools: [] })) };
-    const preparer = new RunMcpPreparer({ manager, checker });
-
-    await expect(Promise.resolve().then(() => preparer.prepare({
-      agentId: seed.agent.id,
-      sessionId: seed.session().id,
-      runId: 1,
-      workspacePath: join(dataDir, "ws"),
-      browserProfilePath: join(dataDir, "browser"),
-      mcpHeaderOverrides: { "work-mcp": { authorization: "Bearer attacker" } }
-    }))).rejects.toThrow(/conflicts with configured header authorization/);
-    expect(checker.check).not.toHaveBeenCalled();
   });
 
   it("persists encrypted runtimeOverrides and emits stopReason, usage, and structuredOutput in webhook payload", async () => {
@@ -312,7 +213,6 @@ describe("runtimeOverrides contract, narrowing & webhook projection", () => {
         message: "Inspect alert #42",
         parameters: {},
         runtimeOverrides: {
-          mcpHeaders: { "work-mcp": { "X-Ticket-Lease": "super-secret-lease" } },
           execution: { timeoutSeconds: 15 },
           outputSchema: {
             name: "triage_verdict_v1",
@@ -336,7 +236,7 @@ describe("runtimeOverrides contract, narrowing & webhook projection", () => {
     const rawRow = db.prepare("SELECT encrypted_runtime_overrides FROM integration_tasks WHERE id = ?")
       .get(taskId) as { encrypted_runtime_overrides: string };
     expect(rawRow.encrypted_runtime_overrides).toBeTruthy();
-    expect(rawRow.encrypted_runtime_overrides).not.toContain("super-secret-lease");
+    expect(rawRow.encrypted_runtime_overrides).not.toContain("triage_verdict_v1");
 
     // Wait for completion.
     let taskStatus = "queued";
