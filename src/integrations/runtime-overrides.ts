@@ -4,49 +4,9 @@ import type { TaskExecutionOverrides, TaskOutputSchema, TaskRuntimeOverrides } f
 
 export type { TaskExecutionOverrides, TaskOutputSchema, TaskRuntimeOverrides };
 
-const FORBIDDEN_MCP_HEADERS = new Set([
-  "host",
-  "content-length",
-  "transfer-encoding",
-  "connection",
-  "keep-alive",
-  "proxy-authorization",
-  "proxy-authenticate",
-  "upgrade",
-  "trailer",
-  "te",
-  "expect",
-  "forwarded",
-  "via"
-]);
-
-const HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-
-export const isForbiddenMcpHeader = (name: string): boolean => {
-  const normalized = name.toLowerCase();
-  return FORBIDDEN_MCP_HEADERS.has(normalized)
-    || normalized.startsWith("proxy-")
-    || normalized.startsWith("x-forwarded-");
-};
-
 const nonEmptyTrimmedString = z.string().refine((value) => value.trim().length > 0);
 
-const mcpHeaderMapSchema = z.record(z.string(), z.string()).superRefine((headers, ctx) => {
-  for (const [name, value] of Object.entries(headers)) {
-    if (!HEADER_NAME_PATTERN.test(name) || isForbiddenMcpHeader(name)) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Forbidden or invalid MCP header name: ${name}` });
-    }
-    if (/[\r\n\0]/.test(value)) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Invalid control character in MCP header value: ${name}` });
-    }
-  }
-});
-
 export const runtimeOverridesSchema: z.ZodType<TaskRuntimeOverrides> = z.object({
-  toolAllowlist: z.object({
-    mcp: z.record(nonEmptyTrimmedString, z.array(nonEmptyTrimmedString).max(256)).optional()
-  }).strict().optional(),
-  mcpHeaders: z.record(nonEmptyTrimmedString, mcpHeaderMapSchema).optional(),
   execution: z.object({
     timeoutSeconds: z.number().int().min(10).max(86_400).optional(),
     maxSteps: z.number().int().min(1).max(500).optional()
@@ -64,29 +24,6 @@ const sortRecord = <T>(record: Record<string, T>): Record<string, T> =>
 /** Produces a canonical, secret-safe fingerprint payload for request idempotency checks. */
 export const fingerprintRuntimeOverrides = (overrides: TaskRuntimeOverrides): Record<string, unknown> => {
   const result: Record<string, unknown> = {};
-  if (overrides.toolAllowlist?.mcp !== undefined) {
-    result.toolAllowlist = {
-      mcp: Object.fromEntries(
-        Object.entries(overrides.toolAllowlist.mcp)
-          .sort(([a], [b]) => a.localeCompare(b))
-          .map(([server, tools]) => [server, [...tools].sort()])
-      )
-    };
-  }
-  if (overrides.mcpHeaders !== undefined) {
-    result.mcpHeaders = Object.fromEntries(
-      Object.entries(overrides.mcpHeaders)
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([server, headers]) => [
-          server,
-          Object.fromEntries(
-            Object.entries(headers)
-              .sort(([a], [b]) => a.localeCompare(b))
-              .map(([name, value]) => [name, createHash("sha256").update(value, "utf8").digest("hex")])
-          )
-        ])
-    );
-  }
   if (overrides.execution !== undefined) {
     result.execution = sortRecord(overrides.execution);
   }
