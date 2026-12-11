@@ -35,8 +35,6 @@ export type ResolveMcpContext = {
   runId: number;
   workspacePath: string;
   browserProfilePath: string;
-  mcpHeaderOverrides?: Record<string, Record<string, string>>;
-  toolAllowlistOverrides?: Record<string, string[]>;
 };
 
 type McpFixedValueInput = {

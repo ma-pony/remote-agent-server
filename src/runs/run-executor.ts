@@ -231,9 +231,7 @@ export class RunExecutor {
           sessionId: session.id,
           runId: run.id,
           workspacePath: session.workspacePath,
-          browserProfilePath,
-          ...(runtimeOverrides?.mcpHeaders !== undefined ? { mcpHeaderOverrides: runtimeOverrides.mcpHeaders } : {}),
-          ...(runtimeOverrides?.toolAllowlist?.mcp !== undefined ? { toolAllowlistOverrides: runtimeOverrides.toolAllowlist.mcp } : {})
+          browserProfilePath
         });
         mcpServers = mcpPreparation instanceof Promise
           ? await withinRunTimeout(mcpPreparation)

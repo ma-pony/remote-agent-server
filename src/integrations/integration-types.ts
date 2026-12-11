@@ -12,10 +12,6 @@ export type TaskExecutionOverrides = {
 };
 
 export type TaskRuntimeOverrides = {
-  toolAllowlist?: {
-    mcp?: Record<string, string[]>;
-  };
-  mcpHeaders?: Record<string, Record<string, string>>;
   execution?: TaskExecutionOverrides;
   outputSchema?: TaskOutputSchema;
 };
