@@ -125,7 +125,10 @@ describe("runtimeOverrides contract, execution caps & webhook projection", () =>
           text: "Done.\n```json\n{\"action_tier\":\"direct_close\",\"confidence\":0.95,\"summary\":\"Self-healed\"}\n```"
         }
       ],
-      result: { status: "completed", output: "Done.\n```json\n{\"action_tier\":\"direct_close\",\"confidence\":0.95,\"summary\":\"Self-healed\"}\n```" }
+      result: { status: "completed", finalUsage: {
+        normalizationProfile: "codex-acp-prompt-v1",
+        tokens: { inputTokens: 100, outputTokens: 5, totalTokens: 105, cachedReadTokens: 70, cachedWriteTokens: 10, thoughtTokens: 2 }
+      } }
     });
     const integrationStore = new IntegrationStore({ db });
     const workspaceManager: WorkspaceManager = {
@@ -276,6 +279,7 @@ describe("runtimeOverrides contract, execution caps & webhook projection", () =>
       result?: { structuredOutput?: Record<string, unknown> };
     };
     expect(payload.task.stopReason).toBe("completed");
+    expect(payload.task.usage).toEqual({ inputTokens: 100, outputTokens: 5, totalTokens: 105, durationMs: expect.any(Number) });
     expect(payload.result?.structuredOutput).toEqual({
       action_tier: "direct_close",
       confidence: 0.95,
@@ -381,9 +385,15 @@ describe("runtimeOverrides contract, execution caps & webhook projection", () =>
     expect(body1.status).toBe("failed");
     expect(body1.stopReason).toBe("max_steps");
 
-    // 2. outputSchema configured but agent replies without valid JSON -> stopReason=invalid_structured_output
+    // One reviewed call fits maxSteps=1, so the Task reaches output validation.
     const invalidOutHarness = await createHarness(createFakeRuntime({
-      events: [{ type: "message", stream: "output", text: "Sorry, no structured JSON here." }],
+      events: [
+        { type: "tool", content: { toolCallId: "tc-1", kind: "execute", status: "started" } },
+        { type: "tool", isApproval: true, content: { toolCallId: "guardian_assessment:r", kind: "think", status: "in_progress" } },
+        { type: "tool", isApproval: true, content: { toolCallId: "guardian_assessment:r", status: "completed" } },
+        { type: "tool", content: { toolCallId: "tc-1", status: "completed" } },
+        { type: "message", stream: "output", text: "Sorry, no structured JSON here." }
+      ],
       result: { status: "completed", output: "Sorry, no structured JSON here." }
     }));
     const submit2 = await invalidOutHarness.app.inject({
@@ -396,6 +406,7 @@ describe("runtimeOverrides contract, execution caps & webhook projection", () =>
         message: "Return verdict",
         parameters: {},
         runtimeOverrides: {
+          execution: { maxSteps: 1 },
           outputSchema: {
             name: "triage_verdict_v1",
             strict: true,
@@ -418,5 +429,11 @@ describe("runtimeOverrides contract, execution caps & webhook projection", () =>
     }
     expect(body2.status).toBe("succeeded");
     expect(body2.stopReason).toBe("invalid_structured_output");
+    const reviews = invalidOutHarness.db.prepare(`
+      SELECT json_extract(content_json, '$.status') AS status FROM events
+      WHERE type = 'tool' AND json_extract(content_json, '$.toolCallId') = ?
+      ORDER BY seq
+    `).all("guardian_assessment:r");
+    expect(reviews).toEqual([{ status: "in_progress" }, { status: "completed" }]);
   });
 });

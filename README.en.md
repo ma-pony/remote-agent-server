@@ -405,6 +405,8 @@ Open **Usage analysis** from the sidebar, an Agent, or a Session. Filter by Agen
 
 Usage analysis is disabled by default; enable it under **System settings → Usage analysis** (`PUT /api/system-settings/usage-analysis` with `{"enabled":true}`). Upgraded installations also start disabled. Runs started while it is disabled record and analyze no prompt, reply, tool, Skill, MCP, or context estimates, and no provider-native logs, HTTP model requests, or manual sources are collected; the HTTP capture relay still forwards model requests. Provider-reported tokens, the usage dashboard, and existing analysis data are kept, and retention cleanup continues. The switch is frozen when a Run starts, so active Runs keep their original setting. After re-enabling, Runs started while disabled are not backfilled with content or tool estimates; retained native logs resume from their last checkpoint.
 
+When Codex reports valid usage on completion or cancellation, the Run and usage dashboard record the prompt totals. Input includes cache reads and writes. Output includes reasoning tokens. Missing usage stays unknown. Context occupancy is tracked separately.
+
 - **Model usage:** inspect provider-reported input, output, and totals alongside missing, conflicting, or undated usage.
 - **Model input context** (default): reconstruct each request's visible input from Codex and Claude Code logs. Separate definitions, arguments, and first/repeated results to identify context that accumulates across turns.
 - **Observed content and capability rankings:** compare MCP, built-ins, CLIs, Skills, plugins, hooks, prompts, replies, and observed reasoning, with call counts, content estimates, and linked evidence.
@@ -689,7 +691,7 @@ A Task may carry optional `runtimeOverrides`. They apply to that Run only, never
 ```
 
 - `execution.timeoutSeconds` accepts 10 to 86400 seconds; the effective timeout is the smaller of this value and the service setting.
-- `execution.maxSteps` accepts 1 to 500 and counts distinct tool calls in the Run (deduplicated by `toolCallId`). Exceeding it stops the Run; the Task ends `failed` with `stopReason` `max_steps`.
+- `execution.maxSteps` accepts 1 to 500 and counts distinct tool calls in the Run (deduplicated by `toolCallId`). Exceeding it stops the Run; the Task ends `failed` with `stopReason` `max_steps`. Codex Guardian approvals remain in the execution history and consume no extra steps. The reviewed tool call still counts toward `maxSteps`.
 - `outputSchema` asks the agent to end with one JSON object matching the JSON Schema (the last ```json block is preferred). The service implements a JSON Schema subset: `type`, `enum`, `required`, `properties`, `items`, `minimum`, `maximum`, and `additionalProperties` (`false` or a sub-schema). With `strict: true`, object schemas that declare `properties` without `additionalProperties` are closed, so extra fields fail validation; with `strict` false or omitted, objects stay open. A valid object is returned on `task.succeeded` as `result.structuredOutput`. Otherwise the Task still ends `succeeded`, with `stopReason` `invalid_structured_output` and no `structuredOutput`.
 - `runtimeOverrides` participate in idempotency checks; reusing a `requestId` with different overrides returns `409 idempotency_conflict`. Unknown or out-of-range fields return `400 invalid_request`.
 

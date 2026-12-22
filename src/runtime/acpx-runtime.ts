@@ -22,6 +22,7 @@ import {
 
 import type { AppConfig } from "../config.js";
 import Database from "better-sqlite3";
+import { z } from "zod";
 import type { Provider, TokenUsage } from "../domain.js";
 import { SystemProviderSessionCleaner } from "./provider-session-cleaner.js";
 import { executionContextAcpSessionKey, executionContextStorageKey } from "./execution-context-storage.js";
@@ -597,11 +598,23 @@ const usageContent = (event: Extract<AcpRuntimeEvent, { type: "status" }>): Part
   return usage;
 };
 
-const mapEvent = (event: AcpRuntimeEvent): RuntimeEvent | undefined => {
+const isGuardianReview = (event: Extract<AcpRuntimeEvent, { type: "tool_call" }>): boolean => {
+  if (!event.toolCallId?.startsWith("guardian_assessment:")) return false;
+  const review = event.tag === "tool_call_update" ? event.rawOutput : event.rawInput;
+  return (event.kind === "think" || event.tag === "tool_call_update")
+    && typeof review === "object" && review !== null && "reviewId" in review
+    && typeof review.reviewId === "string" && review.reviewId.length > 0
+    && event.toolCallId === `guardian_assessment:${review.reviewId}`;
+};
+
+const mapEvent = (event: AcpRuntimeEvent, provider: Provider): RuntimeEvent | undefined => {
   if (event.type === "text_delta") {
     return { type: "message", stream: event.stream ?? "output", text: event.text };
   }
-  if (event.type === "tool_call") return { type: "tool", content: toolContent(event) };
+  if (event.type === "tool_call") return {
+    type: "tool", content: toolContent(event),
+    ...(provider === "codex" && isGuardianReview(event) ? { isApproval: true } : {})
+  };
   if (event.type === "status") {
     if (event.tag === "usage_update") return { type: "usage", usage: usageContent(event) };
     return { type: "status", text: event.text };
@@ -610,10 +623,32 @@ const mapEvent = (event: AcpRuntimeEvent): RuntimeEvent | undefined => {
   return undefined;
 };
 
-const mapResult = (result: AcpRuntimeTurnResult): RuntimeTurnResult => {
-  if (result.status === "completed") return { status: "completed" };
-  if (result.status === "cancelled") return { status: "cancelled" };
-  return { status: "failed", code: result.error.code, message: result.error.message };
+const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+const codexQuota = z.object({
+  token_count: z.object({
+    inputTokens: count, cachedInputTokens: count, cacheWriteInputTokens: count,
+    outputTokens: count, reasoningOutputTokens: count.optional(), totalTokens: count
+  })
+});
+
+const mapResult = (result: AcpRuntimeTurnResult, provider: Provider): RuntimeTurnResult => {
+  if (result.status === "failed") return { status: "failed", code: result.error.code, message: result.error.message };
+  const mapped: RuntimeTurnResult = { status: result.status };
+  if (provider !== "codex") return mapped;
+  // Codex ACP's quota covers one prompt. Its input count excludes both cache subsets.
+  const quota = codexQuota.safeParse(result._meta?.quota);
+  if (!quota.success) return mapped;
+  const t = quota.data.token_count;
+  const inputTokens = t.inputTokens + t.cachedInputTokens + t.cacheWriteInputTokens;
+  if (inputTokens + t.outputTokens !== t.totalTokens || (t.reasoningOutputTokens ?? 0) > t.outputTokens) return mapped;
+  mapped.finalUsage = {
+    normalizationProfile: "codex-acp-prompt-v1",
+    tokens: {
+      inputTokens, cachedReadTokens: t.cachedInputTokens, cachedWriteTokens: t.cacheWriteInputTokens,
+      outputTokens: t.outputTokens, thoughtTokens: t.reasoningOutputTokens ?? null, totalTokens: t.totalTokens
+    }
+  };
+  return mapped;
 };
 
 const systemPrompt = (input: Pick<RuntimeSessionInput, "workspacePath" | "browserProfilePath" | "instructions" | "memory">): string => {
@@ -850,7 +885,7 @@ export class AcpxAgentRuntime implements AgentRuntime {
     this.activeTurns.set(key, activeTurn);
     const result = turn.result.then((raw) => {
       const httpStatus = this.usageCapture?.consumeRunHttpStatus(input.requestId);
-      const mapped = mapResult(raw);
+      const mapped = mapResult(raw, session.provider);
       if (mapped.status === "cancelled" || httpStatus === undefined) return mapped;
       return { ...mapped, httpStatus };
     });
@@ -866,7 +901,7 @@ export class AcpxAgentRuntime implements AgentRuntime {
           let completed = false;
           try {
             for await (const event of turn.events) {
-              const mapped = mapEvent(event);
+              const mapped = mapEvent(event, session.provider);
               if (mapped !== undefined) yield mapped;
             }
             completed = true;

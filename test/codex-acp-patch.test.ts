@@ -19,6 +19,7 @@ type McpServerState = {
   serverInfo?: { name: string; version: string };
 };
 type FixtureState = {
+  metered?: boolean;
   servers?: McpServerState[];
   configuredServers?: string[];
   startupEvents?: Array<{ threadId?: string | null; name?: string; status: string }>;
@@ -158,6 +159,26 @@ const createCodexFixture = async (initialState: FixtureState = {}, timeoutMs = 5
     }
   };
 };
+
+it("preserves per-prompt quota and Guardian identities through the installed Codex ACP and acpx bridges", async () => {
+  const fixture = await createCodexFixture({ metered: true });
+  try {
+    const handle = await fixture.ensure();
+    for (let i = 0; i < 2; i++) {
+      const turn = fixture.startTurn(handle);
+      const tools = [];
+      for await (const event of turn.events) if (event.type === "tool_call") tools.push(event);
+      expect(await turn.result).toMatchObject({ status: "completed", _meta: { quota: { token_count: {
+        inputTokens: 20, cachedInputTokens: 70, cacheWriteInputTokens: 10,
+        outputTokens: 5, reasoningOutputTokens: 2, totalTokens: 105
+      } } } });
+      expect(tools).toMatchObject([
+        { tag: "tool_call", toolCallId: "guardian_assessment:r", kind: "think", rawInput: { reviewId: "r" } },
+        { tag: "tool_call_update", toolCallId: "guardian_assessment:r", rawOutput: { reviewId: "r" } }
+      ]);
+    }
+  } finally { await fixture.cleanup(); }
+});
 
 describe("Codex ACP default network policy", () => {
   it("enables networking for new, reused and resumed sessions without changing workspace sandboxing", async () => {

@@ -20,6 +20,9 @@ import { trackUsageQueryChanges } from "./storage/query-version.js";
 import type { AccountingProjectionJob } from "./storage/accounting-projection.js";
 import { readUsageAnalysisEnabled } from "../settings/usage-analysis-settings-store.js";
 
+export type RunUsageObservation = UsageObservation
+  | Pick<UsageObservation, "sourceId" | "semantics" | "finality" | "normalizationProfile">;
+
 type CollectionFailure = { sessionId: string; status: string; errorCode: string | null; retryable: boolean };
 
 /** The only layer that translates business-table IDs into the reusable usage module. */
@@ -103,7 +106,7 @@ export class HostUsageCollector {
     return `session:${sessionId}:epoch:${row.epoch}`;
   }
 
-  recordRunUsage(runId: number, usage: Partial<TokenUsage>, observation?: UsageObservation): void {
+  recordRunUsage(runId: number, usage: Partial<TokenUsage>, observation?: RunUsageObservation): void {
     const run = this.db.prepare(`SELECT r.session_id, r.started_at, COALESCE(r.provider, a.provider) AS provider,
       context.usage_epoch_id FROM runs r JOIN sessions s ON s.id = r.session_id
       JOIN agents a ON a.id = s.agent_id LEFT JOIN execution_contexts context ON context.id = r.execution_context_id WHERE r.id = ?`)

@@ -1460,6 +1460,62 @@ describe("AcpxAgentRuntime", () => {
     await runtime.shutdown();
   });
 
+  it.each(["completed", "cancelled"] as const)("uses Codex prompt quota on %s, including cache in input only once", async (status) => {
+    const root = makeRoot();
+    const token_count = { inputTokens: 500, cachedInputTokens: 1400, cacheWriteInputTokens: 100,
+      outputTokens: 100, reasoningOutputTokens: 30, totalTokens: 2100 };
+    const acp = runtimeStub({ result: { status, _meta: { quota: { token_count, model_usage: [{ token_count }] }, private: "ignored" } },
+      cumulativeUsage: { totalTokens: 3150 } });
+    acpxMocks.createAcpRuntime.mockReturnValue(acp);
+    const runtime = new AcpxAgentRuntime(makeConfig(root));
+    await runtime.ensureSession(sessionInput(root));
+    const turn = runtime.startTurn({ sessionId: SESSION_ID, requestId: REQUEST_ID, text: "go" });
+    expect(await turn.result).toEqual({ status, finalUsage: {
+      normalizationProfile: "codex-acp-prompt-v1",
+      tokens: { inputTokens: 2000, cachedReadTokens: 1400, cachedWriteTokens: 100,
+        outputTokens: 100, thoughtTokens: 30, totalTokens: 2100 }
+    } });
+    expect(acp.getStatus).not.toHaveBeenCalled();
+    await runtime.shutdown();
+  });
+
+  it.each([
+    ["codex", null], ["codex", { cacheWriteInputTokens: undefined }], ["codex", { inputTokens: -1, totalTokens: 0 }],
+    ["codex", { totalTokens: 8 }], ["codex", { cachedInputTokens: 0.5 }], ["claude_code", {}]
+  ] as const)("does not count invalid or foreign prompt quota for %s (%j)", async (provider, overrides) => {
+    const root = makeRoot();
+    const token_count = overrides === null ? null : {
+      inputTokens: 2, outputTokens: 1, cachedInputTokens: 0, cacheWriteInputTokens: 0, totalTokens: 3, ...overrides
+    };
+    acpxMocks.createAcpRuntime.mockReturnValue(runtimeStub({
+      result: { status: "completed", _meta: { quota: { token_count } } }
+    }));
+    const runtime = new AcpxAgentRuntime(makeConfig(root));
+    await runtime.ensureSession(sessionInput(root, { provider }));
+    const turn = runtime.startTurn({ sessionId: SESSION_ID, requestId: REQUEST_ID, text: "go" });
+    expect(await turn.result).toEqual({ status: "completed" });
+    await runtime.shutdown();
+  });
+
+  it.each(["codex", "claude_code"] as const)("marks only verified Codex Guardian events for %s", async provider => {
+    const root = makeRoot();
+    const id = "guardian_assessment:r";
+    acpxMocks.createAcpRuntime.mockReturnValue(runtimeStub({ events: [
+      { type: "tool_call", tag: "tool_call", kind: "think", text: "Review", toolCallId: id, rawInput: { reviewId: "r" } },
+      { type: "tool_call", tag: "tool_call_update", text: "Approved", toolCallId: id, rawOutput: { reviewId: "r" } },
+      { type: "tool_call", kind: "think", text: "Guardian Review", toolCallId: "guardian_assessment:other", rawInput: { reviewId: "r" } },
+      { type: "tool_call", kind: "execute", text: "MCP", toolCallId: "guardian_assessment:x", rawInput: { server: "s", tool: "t", reviewId: "x" } }
+    ] }));
+    const runtime = new AcpxAgentRuntime(makeConfig(root));
+    await runtime.ensureSession(sessionInput(root, { provider }));
+    const turn = runtime.startTurn({ sessionId: SESSION_ID, requestId: REQUEST_ID, text: "go" });
+    const approvals = [];
+    for await (const event of turn.events) if (event.type === "tool") approvals.push(event.isApproval === true);
+    expect(approvals).toEqual([provider === "codex", provider === "codex", false, false]);
+    await turn.result;
+    await runtime.shutdown();
+  });
+
   it("将 acpx usage_update 保留为结构化用量并独立忽略无效字段", async () => {
     const root = makeRoot();
     const acp = runtimeStub({

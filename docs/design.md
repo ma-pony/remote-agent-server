@@ -172,6 +172,8 @@ Agent 的 `modelPolicy` 有三种格式：
 
 Task 可携带只对本次 Run 生效的 `runtimeOverrides`（支持 `execution` 与 `outputSchema`），持久化在 `integration_tasks.encrypted_runtime_overrides`（加密，重启后 Run 仍按原覆盖执行），并以去敏指纹（`outputSchema` 取 Schema 摘要）参与幂等校验。执行时 `RunExecutor` 读取覆盖：超时取覆盖值与服务配置的较小值；`maxSteps` 按不同 `toolCallId` 计数，超限中止 Run 并记 `run_max_steps_exceeded`。Run 结束时 `IntegrationProjection` 按声明的 `outputSchema`（支持 JSON Schema 子集，`strict` 时未声明 `additionalProperties` 的对象视为封闭）从最终输出提取结构化结果，与 `stopReason`、`usage` 一起写入 Task，并随终态 Webhook 投递；校验失败记为 `invalid_structured_output`，Task 状态不变。
 
+Codex 适配层核对 Guardian 事件的工具标识和审批 ID，标记审批开始和更新事件。执行器保留这些事件及原有审批流程，仅在计算 `maxSteps` 时跳过它们。
+
 Webhook 投递列表的 `latest` 摘要从当前端点的当前订阅页出发，利用 `webhook_deliveries(subscription_id, created_at DESC, id DESC)` 覆盖索引为每个订阅定位一条记录，再按主键读取详情。无投递的订阅不返回摘要，列表筛选和分页不影响摘要。避免从历史投递逐行执行相关子查询和排序，防止同步 SQLite 查询长时间占用事件循环。启动迁移为新库和旧库幂等创建此索引。
 
 ### 6.4 原生 Webhook 入库
@@ -332,6 +334,8 @@ Claude marketplace 的默认严格模式合并插件 manifest 与 marketplace �
 运行对话内容以 Run 和事件序号作幂等键，只保存计数和估算来源；实时路径与历史回补共享同一投影。`user_prompt`、`configured_instructions`、`system_prompt`、`assistant_output`、`assistant_thought` 作为五个独立能力维度，与工具统一筛选、排序和分页。配置指令每 Run 计一次，消息按已持久化片段计量，使用 `contentObservations` 而非工具 `calls`。模型请求保留 system/developer、user、assistant 角色，分别归入系统提示词、用户提示词和模型回复；同一能力行同时承载内容观测及真实模型输入证据，两套数值独立于彼此及 Provider 上报账本。运行内容证据按时间和稳定身份游标分页，详情不返回正文。
 
 `src/agent-usage/core` 和 SQLite 投影使用通用字符串身份；`HostUsageCollector` 负责转换业务 Agent／Session／Run、维护 epoch 和校验宿主映射。Agent／Session 详情与会话列表的累计展示均读取同一账本；列表按当前页 Session ID 一次批量读取，查询在只读 Worker 中完成。来源观察、去重及选定的账本投影保存在现有数据库中，采集记录按最多 100 条分批，事件、上下文派生数据和批次末 checkpoint 在一个事务中提交；读取失败可提交此前已验证的批次，取消后不继续提交。Provider 的缓存字段作为输入子集；未知 scope／semantics 和旧 Session／Run 快照保留证据，不进入可累加总量。父范围汇总与明细按指标选择非重叠会计基础；明细超过滞后的父范围时选明细并报告冲突。
+
+Codex ACP 的终态 `_meta.quota.token_count` 表示单次 prompt 用量。适配层校验计数及总量，合并未缓存输入与缓存读写，按白名单输出数值。执行器将其作为当前 Run 的最终快照写入同一 epoch 的账本，覆盖临时观测并保留上下文占用。超时或中止时只接收清理结束前已返回的用量，不延长等待或改写终态。
 
 MCP 包装器就地提取可见文本并估算参数／结果，通过私有 Unix socket 仅发送计数、字节、部分计量标记与缺口原因，由宿主统一写库；调用开始时冻结 Run 归属，缺少显式执行身份时标为推断。Runtime 工具事件按 Run 模型匹配本地词表，补充 CLI、Skill 读取／脚本及插件归属，目录投影不计为调用。默认排名对照一次性调用内容和按每个已采集模型请求累计的定义、参数、首次／重复结果输入；两者分别保存在 invocation payload 与 context exposure 投影，不能混同，也不能加进 Provider 账单。Skill、插件等维度是重叠视角，不构成可相加账单。
 

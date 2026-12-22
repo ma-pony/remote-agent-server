@@ -4,6 +4,7 @@ const { createInterface } = require("node:readline");
 const model = "fixture-model";
 const thread = { id: "fixture-codex-session", name: null, turns: [] };
 let nextTurn = 0;
+let meteredTurns = 0;
 let mcpPolls = 0;
 const state = () => process.env.CODEX_TEST_STATE_PATH
   ? JSON.parse(readFileSync(process.env.CODEX_TEST_STATE_PATH, "utf8"))
@@ -99,6 +100,16 @@ createInterface({ input: process.stdin }).on("line", line => {
     case "turn/start": {
       const turn = { id: `fixture-turn-${++nextTurn}`, status: "completed", items: [], error: null };
       respond(id, { turn });
+      if (state().metered && params.threadId === thread.id) {
+        const ids = { threadId: thread.id, turnId: turn.id };
+        const review = { ...ids, reviewId: "r", targetItemId: "tool-1", action: { type: "mcpToolCall", server: "fixture", toolName: "test" } };
+        send({ method: "item/autoApprovalReview/started", params: { ...review, review: { status: "inProgress" } } });
+        send({ method: "item/autoApprovalReview/completed", params: { ...review, review: { status: "approved" } } });
+        const counts = n => ({ inputTokens: 100 * n, cachedInputTokens: 70 * n, cacheWriteInputTokens: 10 * n,
+          outputTokens: 5 * n, reasoningOutputTokens: 2 * n, totalTokens: 105 * n });
+        const tokenUsage = { total: counts(++meteredTurns), last: counts(1), modelContextWindow: 10000 };
+        send({ method: "thread/tokenUsage/updated", params: { ...ids, tokenUsage } });
+      }
       send({ method: "turn/completed", params: { threadId: params.threadId, turn } });
       break;
     }
