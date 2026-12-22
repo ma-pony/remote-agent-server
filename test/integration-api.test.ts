@@ -1598,10 +1598,18 @@ describe("Integration endpoint API", () => {
     expect(second.statusCode).toBe(202);
     expect(runtime.startTurn).toHaveBeenCalledTimes(1);
     expect(notices).toHaveLength(1);
-    expect(JSON.parse(notices[0]!.contentJson)).toEqual({
-      code: "agent_disabled",
-      message: "Agent is disabled"
+    const notice = { code: "agent_disabled", message: "Agent is disabled" };
+    expect(JSON.parse(notices[0]!.contentJson)).toEqual(notice);
+    const status = await app.inject({
+      method: "GET",
+      url: `/integration/v1/tasks/${secondTask.taskId}`,
+      headers: endpointHeaders(endpoint.token)
     });
+    for (const response of [status, await submit("request-after-disable")]) {
+      expect(response.json()).toMatchObject({ status: "failed", notice });
+      expect(response.json()).not.toHaveProperty("error");
+      expect(response.json()).not.toHaveProperty("publicNoticeEventSeq");
+    }
   });
 
   it("外部提交冲突返回 409，繁忙 Conversation 不能结束", async () => {

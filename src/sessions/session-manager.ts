@@ -482,6 +482,9 @@ export class SessionManager {
         agent_id: number; provider: Provider; provider_session_id: string | null; legacy_storage_session_id: number | null;
       } | undefined;
     if (row === undefined) throw new SessionManagerError("session_busy");
+    // A queued Run can outlive an Agent being disabled. Validate the live
+    // Session/Agent before retiring its Provider context or touching Runtime.
+    this.getRuntimeContext(row.session_id, row.execution_context_id);
     const resetInput: RuntimeSessionInput = {
       sessionId: row.session_id,
       executionContextId: row.execution_context_id,

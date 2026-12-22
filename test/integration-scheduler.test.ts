@@ -240,7 +240,9 @@ describe("IntegrationTaskScheduler", () => {
     expect(harness.store.getTask(task.id)).toMatchObject({
       status: "failed",
       runId: null,
-      error: "invalid_parameter_snapshot"
+      error: "invalid_parameter_snapshot",
+      publicNoticeCode: "invalid_parameter_snapshot",
+      publicNoticeMessage: "Integration Task parameter snapshot is invalid"
     });
     const deliveries = harness.store.listDeliveries(subscription.id);
     expect(deliveries.map((delivery) => delivery.eventType)).toEqual([

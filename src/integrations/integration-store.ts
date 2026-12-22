@@ -873,9 +873,10 @@ export class IntegrationStore {
     const failed = this.immediateTransaction(() => {
       const finishedAt = new Date().toISOString();
       const result = this.db.prepare(`
-        UPDATE integration_tasks SET status = 'failed', error = ?, finished_at = ?
+        UPDATE integration_tasks SET status = 'failed', error = ?, finished_at = ?,
+          public_notice_code = ?, public_notice_message = ?
         WHERE id = ? AND status = 'queued' AND run_id IS NULL
-      `).run(failure.code, finishedAt, id);
+      `).run(failure.code, finishedAt, failure.code, failure.message, id);
       if (result.changes === 0) return undefined;
       this.appendTaskEventInTransaction({
         taskId: id,

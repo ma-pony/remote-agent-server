@@ -176,6 +176,7 @@ export type ExternalIntegrationTask = {
   status: IntegrationTaskStatus;
   stopReason?: string | null;
   usage?: Record<string, number | string>;
+  notice?: { code: string; message: string };
   result?: { structuredOutput: Record<string, unknown> };
 };
 

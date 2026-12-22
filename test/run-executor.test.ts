@@ -144,6 +144,25 @@ describe("RunExecutor", () => {
     } finally { h.db.close(); }
   });
 
+  it("does not reset a queued Run's Provider context after its Agent is disabled", async () => {
+    const runtime = createFakeRuntime();
+    runtime.reset = vi.fn(async () => undefined);
+    runtime.ensureSession = vi.fn(runtime.ensureSession);
+    const h = setup(runtime, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      () => ({ execution: { resetProviderContext: true } }));
+    try {
+      h.sessionManager.saveExecutionContextProviderSessionId(h.run.executionContextId!, "old-provider-session");
+      h.db.prepare("UPDATE agents SET enabled = 0 WHERE id = (SELECT agent_id FROM sessions WHERE id = ?)").run(TEST_SESSION_ID);
+
+      expect(await h.executor.execute(h.run.id)).toMatchObject({ status: "failed", error: "agent_disabled" });
+      expect(runtime.reset).not.toHaveBeenCalled();
+      expect(runtime.ensureSession).not.toHaveBeenCalled();
+      expect(h.db.prepare("SELECT provider_session_id, retired_at FROM execution_contexts WHERE id = ?").get(h.run.executionContextId))
+        .toEqual({ provider_session_id: "old-provider-session", retired_at: null });
+      expect(h.sessionManager.get(TEST_SESSION_ID)?.providerSessionId).toBe("old-provider-session");
+    } finally { h.db.close(); }
+  });
+
   it("does not let a late reset after timeout alter the next queued Run", async () => {
     vi.useFakeTimers();
     const reset = deferred<void>();

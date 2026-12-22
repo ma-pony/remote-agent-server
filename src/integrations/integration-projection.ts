@@ -5,6 +5,7 @@ import type { RunEventProjection } from "../events/event-store.js";
 import type { RunStateProjection } from "../runs/run-repository.js";
 import type { IntegrationStore } from "./integration-store.js";
 import type { IntegrationTask, TaskRuntimeOverrides } from "./integration-types.js";
+import { validTaskUsage } from "./webhook-contract.js";
 import { extractStructuredOutput, resolveStopReason } from "./runtime-overrides.js";
 
 export type { RunEventProjection, RunStateProjection };
@@ -21,6 +22,27 @@ const record = (value: unknown): Record<string, unknown> | undefined =>
   typeof value === "object" && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown>
     : undefined;
+
+const snapshotObject = (json: string | null) => {
+  if (json === null) return undefined;
+  try { return record(JSON.parse(json)); }
+  catch { return undefined; }
+};
+
+/** Read the same public fields for HTTP retries and reconstructed terminal events. */
+export const publicTaskOutcome = (task: IntegrationTask) => {
+  const usage = snapshotObject(task.usageJson);
+  const structuredOutput = task.status === "succeeded" ? snapshotObject(task.structuredOutputJson) : undefined;
+  const notice = task.status === "failed" && task.publicNoticeCode && task.publicNoticeMessage !== null
+    ? { code: task.publicNoticeCode, message: task.publicNoticeMessage }
+    : undefined;
+  return {
+    ...(task.stopReason !== null ? { stopReason: task.stopReason } : {}),
+    ...(validTaskUsage(usage) ? { usage } : {}),
+    ...(structuredOutput !== undefined ? { structuredOutput } : {}),
+    ...(notice !== undefined ? { notice } : {})
+  };
+};
 
 const nonEmptyString = (value: unknown): string | undefined =>
   typeof value === "string" && value.trim() !== "" ? value : undefined;
@@ -120,7 +142,7 @@ export class IntegrationProjection implements RunStateProjection, RunEventProjec
       usageJson: usage === undefined ? null : JSON.stringify(usage)
     });
     if (task === undefined) return undefined;
-    this.appendFinishedEvents(run, task, completionEvents, structuredOutput, usage);
+    this.appendFinishedEvents(run, task, completionEvents);
     return undefined;
   }
 
@@ -148,14 +170,8 @@ export class IntegrationProjection implements RunStateProjection, RunEventProjec
     }));
   }
 
-  private appendFinishedEvents(
-    run: Run,
-    task: IntegrationTask,
-    events: Event[],
-    structuredOutput?: Record<string, unknown>,
-    usage?: Record<string, number | string>
-  ): void {
-    this.appendTerminalEvent(run, task, structuredOutput, usage);
+  private appendFinishedEvents(run: Run, task: IntegrationTask, events: Event[]): void {
+    this.appendTerminalEvent(run, task);
     this.appendSystemNotice(run, task);
     const output = this.agentOutput(events);
     if (output !== "") this.appendAgentReply(run, task, output);
@@ -225,13 +241,7 @@ export class IntegrationProjection implements RunStateProjection, RunEventProjec
     });
   }
 
-  private appendTerminalEvent(run: Run, task: IntegrationTask, structuredOutput?: Record<string, unknown>, usage?: Record<string, number | string>): void {
-    const notice = run.status === "failed" && task.publicNoticeCode !== null && task.publicNoticeMessage !== null
-      ? { code: task.publicNoticeCode, message: task.publicNoticeMessage }
-      : undefined;
-    const resolvedStructuredOutput = structuredOutput ?? (
-      task.structuredOutputJson !== null ? record(JSON.parse(task.structuredOutputJson)) : undefined
-    );
+  private appendTerminalEvent(run: Run, task: IntegrationTask): void {
     this.dependencies.store.appendTaskEventInTransaction({
       taskId: task.id,
       eventType: `task.${run.status}`,
@@ -240,10 +250,7 @@ export class IntegrationProjection implements RunStateProjection, RunEventProjec
       payload: {
         status: run.status,
         finishedAt: run.finishedAt,
-        ...(task.stopReason !== null ? { stopReason: task.stopReason } : {}),
-        ...(usage !== undefined ? { usage } : {}),
-        ...(resolvedStructuredOutput !== undefined ? { structuredOutput: resolvedStructuredOutput } : {}),
-        ...(notice === undefined ? {} : { notice })
+        ...publicTaskOutcome(task)
       }
     });
   }
