@@ -28,7 +28,7 @@ export type RuntimeSession = { providerSessionId: string | null; projectedSkills
 export type RuntimeTurnInput = { sessionId: number; executionContextId?: number; requestId: number; text: string; attachments?: Array<{ mediaType: string; data: string }> };
 export type RuntimeEvent =
   | { type: "message"; stream: "output" | "thought"; text: string }
-  | { type: "tool"; content: Record<string, unknown> }
+  | { type: "tool"; content: Record<string, unknown>; isApproval?: boolean }
   | { type: "status"; text: string }
   | { type: "usage"; usage: Partial<TokenUsage>; observation?: UsageObservation }
   | { type: "error"; code?: string; message: string };
@@ -36,7 +36,10 @@ export type RuntimeTurnResult = (
   | { status: "completed"; httpStatus?: number }
   | { status: "cancelled" }
   | { status: "failed"; code?: string; message: string; httpStatus?: number }
-);
+) & {
+  /** Normalized totals for this prompt only. Context occupancy stays on the event stream. */
+  finalUsage?: { normalizationProfile: string; tokens: Partial<TokenUsage> };
+};
 export type RuntimeDoctor = { ok: boolean; message: string; details: string[] };
 export type RuntimeModelCatalogInput = {
   agentId: number;

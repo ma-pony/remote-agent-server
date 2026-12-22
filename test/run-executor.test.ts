@@ -215,6 +215,61 @@ describe("RunExecutor", () => {
       expect(JSON.parse(row.estimate_json)).toMatchObject({ model: "resolved-fixture-model" });
     } finally { h.db.close(); }
   });
+  it("accounts for each terminal prompt once with analysis off and preserves context usage", async () => {
+    const tokens = { inputTokens: 2000, cachedReadTokens: 1400, cachedWriteTokens: 100,
+      outputTokens: 100, thoughtTokens: 30, totalTokens: 2100 };
+    const runtime = createFakeRuntime({
+      events: [{ type: "usage", usage: { contextUsedTokens: 555, totalTokens: 500 } }],
+      result: { status: "cancelled", finalUsage: { normalizationProfile: "codex-acp-prompt-v1", tokens } }
+    });
+    const h = setup(runtime);
+    new UsageAnalysisSettingsStore(h.db).update({ enabled: false });
+    for (const n of [1, 2]) {
+      const run = n === 1 ? h.run : h.runRepository.create({ sessionId: TEST_SESSION_ID, input: "again" });
+      expect(await h.executor.execute(run.id)).toMatchObject({ status: "cancelled", usage: { ...tokens, contextUsedTokens: 555 } });
+      expect(h.usageCollector.store.summary()).toMatchObject({
+        accountingBasis: "turn_totals", unverifiedObservations: 0,
+        usage: { totalTokens: 2100 * n, inputTotalTokens: 2000 * n, inputUncachedTokens: 500 * n, cacheReadTokens: 1400 * n }
+      });
+    }
+    const [turn] = h.usageCollector.store.records();
+    h.usageCollector.store.observe(h.usageCollector.binding(TEST_SESSION_ID), {
+      ...turn!, sourceId: "native", eventId: "session-total", scope: "provider_session", semantics: "cumulative",
+      executionId: null, coverageId: "session-total", occurredAt: null,
+      metrics: { inputTotalTokens: 4000, outputTotalTokens: 200, totalTokens: 4200 }
+    });
+    expect(h.usageCollector.store.summary().usage.totalTokens).toBe(4200);
+    h.db.close();
+  });
+
+  it.each([true, false])("uses quota only if available by timeout cleanup (during cleanup: %s)", async (settlesDuringCleanup) => {
+    vi.useFakeTimers();
+    const runtime = createFakeRuntime();
+    const result = deferred<RuntimeTurnResult>();
+    const settle = () => result.resolve({ status: "cancelled", finalUsage: {
+      normalizationProfile: "test", tokens: { inputTokens: 9, outputTokens: 1, totalTokens: 10 }
+    } });
+    runtime.startTurn = () => ({
+      events: { async *[Symbol.asyncIterator]() { yield { type: "usage" as const, usage: { contextUsedTokens: 400 } }; } },
+      result: result.promise,
+      cancel: async () => { if (settlesDuringCleanup) settle(); },
+      closeEvents: async () => undefined
+    });
+    const h = setup(runtime, undefined, undefined, undefined, undefined, 100);
+    try {
+      const execution = h.executor.execute(h.run.id);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(await execution).toMatchObject({ status: "failed", error: "run_timed_out",
+        usage: { contextUsedTokens: 400, totalTokens: settlesDuringCleanup ? 10 : null } });
+      settle();
+      await result.promise;
+      expect(h.usageCollector.store.summary().usage.totalTokens).toBe(settlesDuringCleanup ? 10 : null);
+    } finally {
+      h.db.close();
+      vi.useRealTimers();
+    }
+  });
+
   it("persists usage immediately even when the following runtime event fails", async () => {
     const runtime = createFakeRuntime();
     const h = setup(runtime);
@@ -797,7 +852,7 @@ describe("RunExecutor", () => {
                     value: { type: "message", stream: "output", text: "final answer" } satisfies RuntimeEvent
                   });
                 }
-                result.resolve({ status: "completed" });
+                result.resolve({ status: "completed", finalUsage: { normalizationProfile: "test", tokens: { inputTokens: 8, outputTokens: 2, totalTokens: 10 } } });
                 return new Promise<IteratorResult<RuntimeEvent>>(() => undefined);
               },
               return: returnIterator
@@ -820,7 +875,7 @@ describe("RunExecutor", () => {
       expect(closeEvents.mock.invocationCallOrder[0]).toBeLessThan(returnIterator.mock.invocationCallOrder[0]!);
       expect(setupResult.runRepository.get(setupResult.run.id)).toMatchObject({
         status: "succeeded",
-        result: "final answer"
+        result: "final answer", usage: { totalTokens: 10 }
       });
       expect(setupResult.sessionManager.get(TEST_SESSION_ID)?.status).toBe("idle");
       expect(vi.getTimerCount()).toBe(0);

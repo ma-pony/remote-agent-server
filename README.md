@@ -405,6 +405,8 @@ Codex 启动前会校验并信任服务自己的 RTK Hook；Claude Code 和 Herm
 
 用量分析默认关闭，可在 **系统设置 → 用量分析** 开启（`PUT /api/system-settings/usage-analysis`，`{"enabled":true}`）；从旧版本升级后同样处于关闭状态。关闭期间启动的 Run 不再记录或分析提示词、回复、工具、Skill、MCP、上下文估算，也不采集执行器原生日志、HTTP 模型请求或手动来源；HTTP 采集转发仍正常转发模型请求。Provider 上报的 token、用量看板和已有分析数据保留，保留期清理照常执行。开关在 Run 开始时冻结，正在运行的 Run 保持原设置。重新开启后，关闭期间启动的 Run 不会补算内容和工具估算；仍保留的原生日志会从上次进度继续采集。
 
+Codex 在本轮结束或取消时若返回有效用量，Run 和用量看板会记录本轮 Token。输入总量已包含缓存读取和写入，推理 Token 属于输出的一部分。未上报的用量保持未知，上下文占用不能用于推算累计用量。
+
 - **模型用量**：查看 Provider 上报的输入、输出和总量，以及未上报、冲突和无法定位到日期的用量。
 - **模型输入上下文**（默认）：从 Codex／Claude Code 原生日志重建每次请求的可见输入，区分工具定义、参数、首次与重复结果，识别随多轮对话累积的占用。
 - **观测内容与能力排名**：比较 MCP、内置工具、CLI、Skills、插件、Hook、提示词、回复和已观测思考内容；查看调用次数、内容估算及关联证据。
@@ -697,7 +699,7 @@ HTTP 接入 API 在原请求上增加可选的 `attachments`：
 ```
 
 - `execution.timeoutSeconds`：10 到 86400 秒，实际超时取它与服务配置中的较小值。
-- `execution.maxSteps`：1 到 500，统计本次 Run 中不同的工具调用次数（按 `toolCallId` 去重），超过后终止 Run，Task 以 `failed` 结束，`stopReason` 为 `max_steps`。
+- `execution.maxSteps`：1 到 500，统计本次 Run 中不同的工具调用次数（按 `toolCallId` 去重），超过后终止 Run，Task 以 `failed` 结束，`stopReason` 为 `max_steps`。Codex 的 Guardian 自动审批事件保留在执行记录中，不额外占用 `maxSteps`。被审批的工具调用仍按原规则计步。
 - `outputSchema`：要求 Agent 在最终回复中给出一个匹配 JSON Schema 的 JSON 对象（优先取最后一个 ```json 代码块）。服务实现的是 JSON Schema 子集：`type`、`enum`、`required`、`properties`、`items`、`minimum`、`maximum`、`additionalProperties`（`false` 或子 Schema）。`strict: true` 时，声明了 `properties` 却未写 `additionalProperties` 的对象一律按封闭处理，多余字段即校验失败；`strict` 为 `false` 或省略时对象保持开放。校验通过的对象随 `task.succeeded` 以 `result.structuredOutput` 回传；未通过时 Task 仍为 `succeeded`，但 `stopReason` 为 `invalid_structured_output` 且不含 `structuredOutput`。
 - `runtimeOverrides` 参与幂等校验；同一 `requestId` 携带不同覆盖返回 `409 idempotency_conflict`。字段未知或越界返回 `400 invalid_request`。
 

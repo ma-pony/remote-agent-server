@@ -1,5 +1,5 @@
 import { prepareAttachments } from "../attachments/prepare-attachments.js";
-import type { HostUsageCollector } from "../agent-usage/host-collector.js";
+import type { HostUsageCollector, RunUsageObservation } from "../agent-usage/host-collector.js";
 import { UsageError } from "../agent-usage/core/errors.js";
 import { dirname, join } from "node:path";
 
@@ -138,6 +138,23 @@ export class RunExecutor {
     let liveIterator: AsyncIterator<RuntimeEvent> | undefined;
     let publicNoticeCode: "mcp_preflight_failed" | "run_timed_out" | "run_max_steps_exceeded" | UpstreamGatewayNoticeCode | undefined;
     let usage: Partial<TokenUsage> = {};
+    let finalUsage: RuntimeTurnResult["finalUsage"];
+    const recordUsage = (tokens: Partial<TokenUsage>, observation?: RunUsageObservation): void => {
+      usage = { ...usage, ...tokens };
+      try {
+        this.usageCollector.recordRunUsage(run.id, usage, observation);
+      } catch {
+        // Metering must not change execution or expose provider payloads.
+        console.error(`usage_persistence_failed runId=${run.id}`);
+      }
+    };
+    const applyFinalUsage = (): void => {
+      if (!finalUsage) return;
+      recordUsage(finalUsage.tokens, {
+        sourceId: "runtime", semantics: "snapshot", finality: "final", normalizationProfile: finalUsage.normalizationProfile
+      });
+      finalUsage = undefined;
+    };
     let messageBatch: { stream: "output" | "thought"; text: string; bytes: number } | undefined;
     let messageFlushTimer: ReturnType<typeof setTimeout> | undefined;
     let messageFlushSignal: Promise<TurnRace> | undefined;
@@ -341,7 +358,11 @@ export class RunExecutor {
       const iterator = turn.events[Symbol.asyncIterator]();
       liveIterator = iterator;
       const resultOutcome = turn.result.then<TurnRace, TurnRace>(
-        (result) => ({ source: "result", result }),
+        (result) => {
+          // Cancellation can settle the prompt during bounded cleanup. Never write after Run completion.
+          finalUsage = result.finalUsage;
+          return { source: "result", result };
+        },
         (error: unknown) => ({ source: "result_error", error })
       );
       const maxSteps = runtimeOverrides?.execution?.maxSteps;
@@ -409,13 +430,7 @@ export class RunExecutor {
         }
         await flushMessageBatch();
         if (runtimeEvent.type === "usage") {
-          usage = { ...usage, ...runtimeEvent.usage };
-          try {
-            this.usageCollector.recordRunUsage(run.id, usage, runtimeEvent.observation);
-          } catch {
-            // Observability failure must not change the model's business result or expose payloads.
-            console.error(`usage_persistence_failed runId=${run.id}`);
-          }
+          recordUsage(runtimeEvent.usage, runtimeEvent.observation);
           nextEvent = this.nextEvent(iterator);
           continue;
         }
@@ -432,7 +447,7 @@ export class RunExecutor {
               else console.error(`runtime_capability_persistence_failed runId=${run.id}`);
             }
           }
-          if (maxSteps !== undefined) {
+          if (maxSteps !== undefined && !runtimeEvent.isApproval) {
             const rawToolCallId = runtimeEvent.content.toolCallId;
             const stepKey = typeof rawToolCallId === "string" && rawToolCallId.trim() !== ""
               ? rawToolCallId.trim()
@@ -449,6 +464,7 @@ export class RunExecutor {
         nextEvent = this.nextEvent(iterator);
       }
 
+      applyFinalUsage();
       return this.finishFromCanonicalResult(run.id, output, result, usage);
     } catch (error) {
       clearMessageFlushTimer();
@@ -456,6 +472,7 @@ export class RunExecutor {
       if ((error instanceof RunTimedOutError || error instanceof RunMaxStepsExceededError) && run.executionContextId !== null) {
         await this.releaseSessionBestEffort(run.sessionId);
       }
+      applyFinalUsage();
       const message = errorMessage(error);
       const gatewayFailure = classifyUpstreamHttpStatus(extractHttpStatusFromError(error));
       const stableNoticeCode = publicNoticeCode
