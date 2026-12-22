@@ -14,6 +14,7 @@ import type {
   IntegrationTask,
   TaskRuntimeOverrides
 } from "./integration-types.js";
+import { publicTaskOutcome } from "./integration-projection.js";
 import { appendOutputSchemaInstruction, fingerprintRuntimeOverrides } from "./runtime-overrides.js";
 
 export type SubmitIntegrationTaskInput = {
@@ -185,6 +186,7 @@ export class IntegrationCoordinator {
     const conversationKey = task.conversationId === null
       ? null
       : this.dependencies.store.getConversation(task.conversationId)?.conversationKey ?? null;
+    const { structuredOutput, ...outcome } = publicTaskOutcome(task);
     return {
       taskId: task.id,
       requestId: task.requestId,
@@ -192,7 +194,8 @@ export class IntegrationCoordinator {
       sessionId: task.sessionId,
       runId: task.runId,
       status: task.status,
-      ...(task.encryptedRuntimeOverrides !== null && task.stopReason !== null ? { stopReason: task.stopReason } : {})
+      ...outcome,
+      ...(structuredOutput === undefined ? {} : { result: { structuredOutput } })
     };
   }
 

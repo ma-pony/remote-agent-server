@@ -954,6 +954,27 @@ describe("WebhookDispatcher", () => {
         SELECT event_sequence, event_sequences_json FROM integration_tasks WHERE id = ?
       `).get(task.id)
     }).toEqual(snapshot);
+
+    // With both copies gone, repair must read the snapshot even after raw tools expire.
+    const removeTerminal = () => {
+      harness.db.prepare("DELETE FROM webhook_deliveries WHERE task_id = ? AND event_type = 'task.succeeded'").run(task.id);
+      harness.db.prepare("DELETE FROM integration_task_events WHERE task_id = ? AND event_type = 'task.succeeded'").run(task.id);
+    };
+    const repairedTask = () => {
+      projection.repairAll();
+      const delivery = harness.store.findDeliveryByEventKey(subscription.id, `${task.id}:task.succeeded`)!;
+      return JSON.parse(delivery.payloadJson).task;
+    };
+    removeTerminal();
+    harness.db.prepare("DELETE FROM events WHERE run_id = ? AND type = 'tool'").run(run.id);
+    const originalUsage = JSON.parse(originalProjected["task.succeeded"]!.payloadJson).task.usage;
+    expect(originalUsage).toMatchObject({ toolCalls: 1 });
+    expect(repairedTask().usage).toEqual(originalUsage);
+    for (const invalid of ["{", '{"privateCounter":42}']) {
+      removeTerminal();
+      harness.db.prepare("UPDATE integration_tasks SET usage_json = ? WHERE id = ?").run(invalid, task.id);
+      expect(repairedTask()).not.toHaveProperty("usage");
+    }
     harness.db.close();
   });
 

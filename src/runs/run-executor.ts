@@ -61,7 +61,7 @@ const persistedEvent = (event: Exclude<RuntimeEvent, { type: "usage" }>): { type
     case "message":
       return { type: "message", content: { stream: event.stream, text: event.text } };
     case "tool":
-      return { type: "tool", content: event.content };
+      return { type: "tool", content: { ...event.content, ...(event.isApproval === true ? { isApproval: true } : {}) } };
     case "status":
       return { type: "status", content: { text: event.text } };
     case "error":
@@ -231,7 +231,10 @@ export class RunExecutor {
         }
         return outcome.value;
       };
-      const { agent, session, executionContext } = this.sessionManager.getRuntimeContext(run.sessionId, run.executionContextId);
+      const contextId = runtimeOverrides?.execution?.resetProviderContext === true
+        ? await withinRunTimeout(this.sessionManager.resetProviderContextForRun(run.id))
+        : run.executionContextId;
+      const { agent, session, executionContext } = this.sessionManager.getRuntimeContext(run.sessionId, contextId);
       const rtk = await this.rtkManager?.resolveForRun(executionContext.provider);
       if (rtk) {
         const { binaryPath: _privatePath, ...snapshot } = rtk;

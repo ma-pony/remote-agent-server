@@ -41,7 +41,8 @@ const setup = (
   providerExtensionRevision = vi.fn(async () => "extensions-v1"),
   runTimeoutMs?: number,
   runtimeSettings?: { getRuntime(): { runTimeoutMinutes: number; sessionStorageRetentionHours: number } },
-  rtkManager?: import("../src/runs/run-executor.js").RunExecutorDependencies["rtkManager"]
+  rtkManager?: import("../src/runs/run-executor.js").RunExecutorDependencies["rtkManager"],
+  runtimeOverridesResolver?: import("../src/runs/run-executor.js").RunExecutorDependencies["runtimeOverridesResolver"]
 ) => {
   const root = mkdtempSync(join(tmpdir(), "remote-agent-executor-"));
   tempDirectories.push(root);
@@ -82,7 +83,8 @@ const setup = (
     providerExtensionManager: { revision: providerExtensionRevision, enabledSkills: vi.fn(async () => []) },
     runtimeSettings,
     runTimeoutMs,
-    usageCollector
+    usageCollector,
+    runtimeOverridesResolver
   });
   return {
     db,
@@ -103,6 +105,91 @@ afterEach(() => {
 });
 
 describe("RunExecutor", () => {
+  it("resets only the Provider context when a Task requests it", async () => {
+    const runtime = createFakeRuntime({ providerSessionId: "fresh-provider-session" });
+    runtime.reset = vi.fn(async () => undefined);
+    const h = setup(runtime, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      () => ({ execution: { resetProviderContext: true } }));
+    try {
+      h.sessionManager.saveExecutionContextProviderSessionId(h.run.executionContextId!, "old-provider-session");
+      const completed = await h.executor.execute(h.run.id);
+      expect(completed).toMatchObject({ status: "succeeded" });
+      expect(runtime.reset).toHaveBeenCalledWith(expect.objectContaining({
+        sessionId: TEST_SESSION_ID, executionContextId: expect.any(Number), providerSessionId: "old-provider-session"
+      }));
+      expect(h.runRepository.get(h.run.id)).toMatchObject({ status: "succeeded" });
+      expect(h.sessionManager.get(TEST_SESSION_ID)).toMatchObject({
+        status: "idle", workspacePath: h.workspacePath, providerSessionId: "fresh-provider-session"
+      });
+      const contexts = h.db.prepare("SELECT id, retired_at, usage_epoch_id FROM execution_contexts WHERE session_id = ? ORDER BY id").all(TEST_SESSION_ID) as Array<{ id: number; retired_at: string | null; usage_epoch_id: string }>;
+      expect(contexts).toHaveLength(2);
+      expect(contexts[0]).toMatchObject({ id: h.run.executionContextId, retired_at: expect.any(String) });
+      expect(contexts[1]).toMatchObject({ retired_at: null, usage_epoch_id: expect.any(String) });
+      expect(contexts[1]!.usage_epoch_id).not.toBe(contexts[0]!.usage_epoch_id);
+    } finally { h.db.close(); }
+  });
+
+  it("does not resume a discarded Provider context after reset fails", async () => {
+    const runtime = createFakeRuntime();
+    runtime.reset = vi.fn(async () => { throw new Error("reset failed"); });
+    runtime.ensureSession = vi.fn(runtime.ensureSession);
+    const h = setup(runtime, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      () => ({ execution: { resetProviderContext: true } }));
+    try {
+      h.sessionManager.saveExecutionContextProviderSessionId(h.run.executionContextId!, "old-provider-session");
+      expect(await h.executor.execute(h.run.id)).toMatchObject({ status: "failed", error: "runtime_reset_failed" });
+      expect(runtime.ensureSession).not.toHaveBeenCalled();
+      const contexts = h.db.prepare("SELECT provider_session_id, retired_at FROM execution_contexts WHERE session_id = ? ORDER BY id").all(TEST_SESSION_ID) as Array<{ provider_session_id: string | null; retired_at: string | null }>;
+      expect(contexts).toEqual([{ provider_session_id: "old-provider-session", retired_at: expect.any(String) }, { provider_session_id: null, retired_at: null }]);
+    } finally { h.db.close(); }
+  });
+
+  it("does not reset a queued Run's Provider context after its Agent is disabled", async () => {
+    const runtime = createFakeRuntime();
+    runtime.reset = vi.fn(async () => undefined);
+    runtime.ensureSession = vi.fn(runtime.ensureSession);
+    const h = setup(runtime, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      () => ({ execution: { resetProviderContext: true } }));
+    try {
+      h.sessionManager.saveExecutionContextProviderSessionId(h.run.executionContextId!, "old-provider-session");
+      h.db.prepare("UPDATE agents SET enabled = 0 WHERE id = (SELECT agent_id FROM sessions WHERE id = ?)").run(TEST_SESSION_ID);
+
+      expect(await h.executor.execute(h.run.id)).toMatchObject({ status: "failed", error: "agent_disabled" });
+      expect(runtime.reset).not.toHaveBeenCalled();
+      expect(runtime.ensureSession).not.toHaveBeenCalled();
+      expect(h.db.prepare("SELECT provider_session_id, retired_at FROM execution_contexts WHERE id = ?").get(h.run.executionContextId))
+        .toEqual({ provider_session_id: "old-provider-session", retired_at: null });
+      expect(h.sessionManager.get(TEST_SESSION_ID)?.providerSessionId).toBe("old-provider-session");
+    } finally { h.db.close(); }
+  });
+
+  it("does not let a late reset after timeout alter the next queued Run", async () => {
+    vi.useFakeTimers();
+    const reset = deferred<void>();
+    const runtime = createFakeRuntime({ providerSessionId: "fresh-provider-session" });
+    runtime.reset = vi.fn(() => reset.promise);
+    runtime.ensureSession = vi.fn(runtime.ensureSession);
+    let resetRunId = 0;
+    const h = setup(runtime, undefined, undefined, undefined, undefined, 100, undefined, undefined,
+      (runId) => runId === resetRunId ? { execution: { resetProviderContext: true } } : undefined);
+    resetRunId = h.run.id;
+    try {
+      h.sessionManager.saveExecutionContextProviderSessionId(h.run.executionContextId!, "old-provider-session");
+      const first = h.executor.execute(h.run.id);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(await first).toMatchObject({ status: "failed", error: "run_timed_out" });
+      reset.resolve();
+      await Promise.resolve();
+      const second = h.runRepository.create({ sessionId: TEST_SESSION_ID, input: "next" });
+      expect(await h.executor.execute(second.id)).toMatchObject({ status: "succeeded" });
+      const lastInput = (runtime.ensureSession as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0] as { executionContextId: number; providerSessionId: string | null };
+      expect(lastInput).toMatchObject({ providerSessionId: null });
+      expect(lastInput.executionContextId).not.toBe(h.run.executionContextId);
+    } finally {
+      h.db.close();
+      vi.useRealTimers();
+    }
+  });
   it("binds A→B→A Runs to fresh native contexts and delivers a manual handoff only to B's first Turn", async () => {
     const runtime = createFakeRuntime({ result: { status: "completed" }, providerSessionId: "native" });
     runtime.ensureSession = vi.fn(runtime.ensureSession);

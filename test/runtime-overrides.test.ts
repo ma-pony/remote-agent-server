@@ -119,6 +119,9 @@ describe("runtimeOverrides contract, execution caps & webhook projection", () =>
     const dataDir = mkdtempSync(join(tmpdir(), "remote-agent-overrides-e2e-"));
     const runtime = createFakeRuntime({
       events: [
+        { type: "tool", isApproval: true, content: { toolCallId: "guardian_assessment:r", status: "completed" } },
+        { type: "tool", content: { toolCallId: "lookup-1", status: "started" } },
+        { type: "tool", content: { toolCallId: "lookup-1", status: "completed" } },
         {
           type: "message",
           stream: "output",
@@ -275,11 +278,14 @@ describe("runtimeOverrides contract, execution caps & webhook projection", () =>
     })).toBe(true);
 
     const payload = JSON.parse(succeededDelivery!.payload_json) as {
-      task: { stopReason?: string; usage?: Record<string, number> };
+      task: { stopReason?: string; usage?: Record<string, number | string> };
       result?: { structuredOutput?: Record<string, unknown> };
     };
     expect(payload.task.stopReason).toBe("completed");
-    expect(payload.task.usage).toEqual({ inputTokens: 100, outputTokens: 5, totalTokens: 105, durationMs: expect.any(Number) });
+    expect(payload.task.usage).toEqual({
+      inputTokens: 100, cachedReadTokens: 70, cachedWriteTokens: 10, thoughtTokens: 2,
+      outputTokens: 5, totalTokens: 105, toolCalls: 1, durationMs: expect.any(Number)
+    });
     expect(payload.result?.structuredOutput).toEqual({
       action_tier: "direct_close",
       confidence: 0.95,

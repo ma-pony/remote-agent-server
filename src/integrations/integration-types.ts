@@ -9,6 +9,8 @@ export type TaskOutputSchema = {
 export type TaskExecutionOverrides = {
   timeoutSeconds?: number;
   maxSteps?: number;
+  /** Start this Task with a fresh Provider conversation in the existing business Session. */
+  resetProviderContext?: boolean;
 };
 
 export type TaskRuntimeOverrides = {
@@ -155,6 +157,7 @@ export type IntegrationTask = {
   error: string | null;
   stopReason: string | null;
   structuredOutputJson: string | null;
+  usageJson: string | null;
   eventSequence: number;
   publicNoticeCode: string | null;
   publicNoticeMessage: string | null;
@@ -172,6 +175,9 @@ export type ExternalIntegrationTask = {
   runId: number | null;
   status: IntegrationTaskStatus;
   stopReason?: string | null;
+  usage?: Record<string, number | string>;
+  notice?: { code: string; message: string };
+  result?: { structuredOutput: Record<string, unknown> };
 };
 
 export type WebhookSubscription = {

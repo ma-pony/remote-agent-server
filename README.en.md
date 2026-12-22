@@ -692,8 +692,11 @@ A Task may carry optional `runtimeOverrides`. They apply to that Run only, never
 
 - `execution.timeoutSeconds` accepts 10 to 86400 seconds; the effective timeout is the smaller of this value and the service setting.
 - `execution.maxSteps` accepts 1 to 500 and counts distinct tool calls in the Run (deduplicated by `toolCallId`). Exceeding it stops the Run; the Task ends `failed` with `stopReason` `max_steps`. Codex Guardian approvals remain in the execution history and consume no extra steps. The reviewed tool call still counts toward `maxSteps`.
+- `execution.resetProviderContext: true` discards the prior Provider conversation immediately before this Task starts. It retains the business Session, Workspace, Run history, usage, and the shared Conversation for its following Tasks.
 - `outputSchema` asks the agent to end with one JSON object matching the JSON Schema (the last ```json block is preferred). The service implements a JSON Schema subset: `type`, `enum`, `required`, `properties`, `items`, `minimum`, `maximum`, and `additionalProperties` (`false` or a sub-schema). With `strict: true`, object schemas that declare `properties` without `additionalProperties` are closed, so extra fields fail validation; with `strict` false or omitted, objects stay open. A valid object is returned on `task.succeeded` as `result.structuredOutput`. Otherwise the Task still ends `succeeded`, with `stopReason` `invalid_structured_output` and no `structuredOutput`.
 - `runtimeOverrides` participate in idempotency checks; reusing a `requestId` with different overrides returns `409 idempotency_conflict`. Unknown or out-of-range fields return `400 invalid_request`.
+
+Terminal `GET /integration/v1/tasks/:id` and a repeated terminal `POST` return the same optional `usage` object and `result.structuredOutput`. When a failure has a public notice, the response includes the same top-level `notice.code` and `notice.message` as `task.failed` so callers can decide whether to retry. Usage may contain `inputTokens`, cache read/write tokens, reasoning tokens, output and total tokens, `toolCalls`, `durationMs`, and `model` when reported or resolved.
 
 ### 3. Query the task until completion
 
@@ -856,7 +859,7 @@ Supported subscription events:
 On `task.succeeded`, `task.failed`, and `task.cancelled`, the `task` object also contains:
 
 - `stopReason`: why the Run ended. `completed`, `invalid_structured_output` (an `outputSchema` was declared but the final reply failed validation; the Task still ends `succeeded`), `cancelled`, `timeout`, `max_steps`, `mcp_error` (MCP preflight failed), `agent_disabled`, `server_restarted`, `upstream_*` (upstream gateway errors), or `runtime_error` (other runtime errors).
-- `usage`: optional `inputTokens`, `outputTokens`, `totalTokens`, and `durationMs`.
+- `usage` may include `inputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`, `outputTokens`, `totalTokens`, `toolCalls`, `durationMs` and `model`.
 
 When an `outputSchema` was declared and validation passed, `task.succeeded` also carries a top-level `result.structuredOutput`.
 
