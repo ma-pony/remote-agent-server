@@ -700,8 +700,11 @@ HTTP 接入 API 在原请求上增加可选的 `attachments`：
 
 - `execution.timeoutSeconds`：10 到 86400 秒，实际超时取它与服务配置中的较小值。
 - `execution.maxSteps`：1 到 500，统计本次 Run 中不同的工具调用次数（按 `toolCallId` 去重），超过后终止 Run，Task 以 `failed` 结束，`stopReason` 为 `max_steps`。Codex 的 Guardian 自动审批事件保留在执行记录中，不额外占用 `maxSteps`。被审批的工具调用仍按原规则计步。
+- `execution.resetProviderContext: true`：本次 Task 启动前丢弃旧 Provider 对话。业务 Session、Workspace、Run 历史、用量和后续 Task 复用的 Conversation 均会保留。
 - `outputSchema`：要求 Agent 在最终回复中给出一个匹配 JSON Schema 的 JSON 对象（优先取最后一个 ```json 代码块）。服务实现的是 JSON Schema 子集：`type`、`enum`、`required`、`properties`、`items`、`minimum`、`maximum`、`additionalProperties`（`false` 或子 Schema）。`strict: true` 时，声明了 `properties` 却未写 `additionalProperties` 的对象一律按封闭处理，多余字段即校验失败；`strict` 为 `false` 或省略时对象保持开放。校验通过的对象随 `task.succeeded` 以 `result.structuredOutput` 回传；未通过时 Task 仍为 `succeeded`，但 `stopReason` 为 `invalid_structured_output` 且不含 `structuredOutput`。
 - `runtimeOverrides` 参与幂等校验；同一 `requestId` 携带不同覆盖返回 `409 idempotency_conflict`。字段未知或越界返回 `400 invalid_request`。
+
+终态 `GET /integration/v1/tasks/:id` 与终态幂等重试的 `POST` 返回相同的可选 `usage` 和 `result.structuredOutput`。`usage` 在可获得时包含输入、缓存读写、推理、输出、总 Token、业务工具调用数 `toolCalls`、`durationMs` 与 `model`。
 
 ### 3. 查询 Task 直到完成
 

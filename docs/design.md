@@ -170,7 +170,7 @@ Agent 的 `modelPolicy` 有三种格式：
 
 相同 Conversation 的 Task 严格串行，避免多个 Run 并发修改同一个 Workspace 或 Provider 上下文。
 
-Task 可携带只对本次 Run 生效的 `runtimeOverrides`（支持 `execution` 与 `outputSchema`），持久化在 `integration_tasks.encrypted_runtime_overrides`（加密，重启后 Run 仍按原覆盖执行），并以去敏指纹（`outputSchema` 取 Schema 摘要）参与幂等校验。执行时 `RunExecutor` 读取覆盖：超时取覆盖值与服务配置的较小值；`maxSteps` 按不同 `toolCallId` 计数，超限中止 Run 并记 `run_max_steps_exceeded`。Run 结束时 `IntegrationProjection` 按声明的 `outputSchema`（支持 JSON Schema 子集，`strict` 时未声明 `additionalProperties` 的对象视为封闭）从最终输出提取结构化结果，与 `stopReason`、`usage` 一起写入 Task，并随终态 Webhook 投递；校验失败记为 `invalid_structured_output`，Task 状态不变。
+Task 可携带只对本次 Run 生效的 `runtimeOverrides`（支持 `execution` 与 `outputSchema`），持久化在 `integration_tasks.encrypted_runtime_overrides`（加密，重启后 Run 仍按原覆盖执行），并以去敏指纹（`outputSchema` 取 Schema 摘要）参与幂等校验。执行时 `RunExecutor` 读取覆盖：超时取覆盖值与服务配置的较小值；`maxSteps` 按不同 `toolCallId` 计数，超限中止 Run 并记 `run_max_steps_exceeded`。`execution.resetProviderContext` 会在 Run 开始前仅重置 Provider 上下文，保留业务 Session、Workspace、历史和用量。Run 结束时 `IntegrationProjection` 按声明的 `outputSchema`（支持 JSON Schema 子集，`strict` 时未声明 `additionalProperties` 的对象视为封闭）从最终输出提取结构化结果，与 `stopReason`、`usage` 一起写入 Task，并随终态 Webhook 投递。外部 Task 读取模型也会把相同的终态用量和结构化结论返回给幂等重试。校验失败记为 `invalid_structured_output`，Task 状态不变。
 
 Codex 适配层核对 Guardian 事件的工具标识和审批 ID，标记审批开始和更新事件。执行器保留这些事件及原有审批流程，仅在计算 `maxSteps` 时跳过它们。
 

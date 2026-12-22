@@ -752,6 +752,7 @@ export const migrate = (
       error TEXT,
       stop_reason TEXT,
       structured_output_json TEXT,
+      usage_json TEXT,
       event_sequence INTEGER NOT NULL DEFAULT 0,
       event_sequences_json TEXT NOT NULL DEFAULT '{}',
       event_dispatch_orders_json TEXT NOT NULL DEFAULT '{}',
@@ -1000,6 +1001,9 @@ export const migrate = (
   }
   if (!hasColumn("integration_tasks", "structured_output_json")) {
     db.exec("ALTER TABLE integration_tasks ADD COLUMN structured_output_json TEXT");
+  }
+  if (!hasColumn("integration_tasks", "usage_json")) {
+    db.exec("ALTER TABLE integration_tasks ADD COLUMN usage_json TEXT");
   }
   for (const column of [
     "input_tokens",

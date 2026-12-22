@@ -14,6 +14,7 @@ import type {
   IntegrationTask,
   TaskRuntimeOverrides
 } from "./integration-types.js";
+import { validTaskUsage } from "./webhook-contract.js";
 import { appendOutputSchemaInstruction, fingerprintRuntimeOverrides } from "./runtime-overrides.js";
 
 export type SubmitIntegrationTaskInput = {
@@ -185,6 +186,8 @@ export class IntegrationCoordinator {
     const conversationKey = task.conversationId === null
       ? null
       : this.dependencies.store.getConversation(task.conversationId)?.conversationKey ?? null;
+    const usage = task.usageJson === null ? undefined : this.publicTaskUsage(task.usageJson);
+    const structuredOutput = task.structuredOutputJson === null ? undefined : this.structuredOutput(task.structuredOutputJson);
     return {
       taskId: task.id,
       requestId: task.requestId,
@@ -192,8 +195,24 @@ export class IntegrationCoordinator {
       sessionId: task.sessionId,
       runId: task.runId,
       status: task.status,
-      ...(task.encryptedRuntimeOverrides !== null && task.stopReason !== null ? { stopReason: task.stopReason } : {})
+      ...(task.stopReason !== null ? { stopReason: task.stopReason } : {}),
+      ...(usage === undefined ? {} : { usage }),
+      ...(structuredOutput === undefined ? {} : { result: { structuredOutput } })
     };
+  }
+
+  private publicTaskUsage(value: string): Record<string, number | string> | undefined {
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      return validTaskUsage(parsed) ? parsed : undefined;
+    } catch { return undefined; }
+  }
+
+  private structuredOutput(value: string): Record<string, unknown> | undefined {
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
+    } catch { return undefined; }
   }
 
   getConversation(endpointId: number, conversationKey: string): IntegrationConversation | undefined {

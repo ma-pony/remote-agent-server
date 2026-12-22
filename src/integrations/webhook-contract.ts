@@ -48,11 +48,14 @@ const validEndpoint = (value: unknown, endpointId: number): boolean => {
     && nonEmptyString(endpoint.slug);
 };
 
-const validTaskUsage = (value: unknown): boolean => {
+export const validTaskUsage = (value: unknown): value is Record<string, number | string> => {
   const usage = record(value);
   if (usage === undefined) return false;
-  const allowedKeys = ["steps", "inputTokens", "outputTokens", "totalTokens", "durationMs"];
-  return Object.keys(usage).every((key) => allowedKeys.includes(key) && typeof usage[key] === "number" && Number.isFinite(usage[key]));
+  const numericKeys = ["steps", "toolCalls", "inputTokens", "cachedReadTokens", "cachedWriteTokens", "thoughtTokens", "outputTokens", "totalTokens", "durationMs"];
+  return Object.keys(usage).every((key) =>
+    (numericKeys.includes(key) && typeof usage[key] === "number" && Number.isFinite(usage[key]))
+    || (key === "model" && nonEmptyString(usage[key]))
+  );
 };
 
 const validTask = (value: unknown): boolean => {

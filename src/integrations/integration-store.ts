@@ -67,6 +67,7 @@ type TaskRow = {
   error: string | null;
   stop_reason: string | null;
   structured_output_json: string | null;
+  usage_json: string | null;
   event_sequence: number;
   event_sequences_json: string;
   event_dispatch_orders_json: string;
@@ -287,6 +288,7 @@ const toTask = (row: TaskRow): IntegrationTask => ({
   error: row.error,
   stopReason: row.stop_reason,
   structuredOutputJson: row.structured_output_json,
+  usageJson: row.usage_json,
   eventSequence: row.event_sequence,
   publicNoticeCode: row.public_notice_code,
   publicNoticeMessage: row.public_notice_message,
@@ -842,13 +844,13 @@ export class IntegrationStore {
   finishTaskInTransaction(
     run: Run,
     notice?: { code: string; message: string; eventSeq: number | null },
-    metadata?: { stopReason?: string | null; structuredOutputJson?: string | null }
+    metadata?: { stopReason?: string | null; structuredOutputJson?: string | null; usageJson?: string | null }
   ): IntegrationTask | undefined {
     const result = this.db.prepare(`
       UPDATE integration_tasks
       SET status = ?, result = ?, error = ?, finished_at = ?,
           public_notice_code = ?, public_notice_message = ?, public_notice_event_seq = ?,
-          stop_reason = ?, structured_output_json = ?
+          stop_reason = ?, structured_output_json = ?, usage_json = ?
       WHERE run_id = ? AND status IN ('queued', 'running')
     `).run(
       run.status,
@@ -860,6 +862,7 @@ export class IntegrationStore {
       notice?.eventSeq ?? null,
       metadata?.stopReason ?? null,
       metadata?.structuredOutputJson ?? null,
+      metadata?.usageJson ?? null,
       run.id
     );
     return result.changes === 0 ? undefined : this.getTaskByRun(run.id);

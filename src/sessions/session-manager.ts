@@ -18,11 +18,12 @@ import {
   type ProjectEnvironmentCommands
 } from "../project-environments/project-environment-commands.js";
 import { ProjectEnvironmentStore } from "../project-environments/project-environment-store.js";
-import type { AgentRuntime } from "../runtime/agent-runtime.js";
+import type { AgentRuntime, RuntimeSessionInput } from "../runtime/agent-runtime.js";
 import {
   SystemProviderSessionCleaner,
   type ProviderSessionCleaner
 } from "../runtime/provider-session-cleaner.js";
+import { executionContextStorageKey } from "../runtime/execution-context-storage.js";
 import { WorkspaceCreateError, type WorkspaceManager } from "../workspaces/workspace-manager.js";
 import { completeSessionMaintenance, type SessionMaintenanceOperation } from "./session-maintenance.js";
 
@@ -461,6 +462,58 @@ export class SessionManager {
       providerSessionId: context.provider_session_id, legacyStorageSessionId: context.legacy_storage_session_id, handoff: context.handoff,
       createdAt: context.created_at, retiredAt: context.retired_at
     } };
+  }
+
+  /**
+   * Creates a new accounting/context epoch for one already-running Run, then
+   * discards only the retired Provider state. If discard fails the old epoch
+   * remains retired, so a later Run cannot resume a partially discarded context.
+   */
+  async resetProviderContextForRun(runId: number): Promise<number> {
+    const row = this.db.prepare(`SELECT run.id AS run_id, run.session_id, run.execution_context_id,
+      session.workspace_path, session.instructions_snapshot, agent.id AS agent_id,
+      context.provider, context.provider_session_id, context.legacy_storage_session_id
+      FROM runs run
+      JOIN sessions session ON session.id = run.session_id
+      JOIN agents agent ON agent.id = session.agent_id
+      JOIN execution_contexts context ON context.id = run.execution_context_id
+      WHERE run.id = ? AND run.status = 'running' AND context.retired_at IS NULL`).get(runId) as {
+        run_id: number; session_id: number; execution_context_id: number; workspace_path: string; instructions_snapshot: string;
+        agent_id: number; provider: Provider; provider_session_id: string | null; legacy_storage_session_id: number | null;
+      } | undefined;
+    if (row === undefined) throw new SessionManagerError("session_busy");
+    const resetInput: RuntimeSessionInput = {
+      sessionId: row.session_id,
+      executionContextId: row.execution_context_id,
+      storageKey: row.legacy_storage_session_id === null ? executionContextStorageKey(row.execution_context_id) : String(row.legacy_storage_session_id),
+      agentId: row.agent_id,
+      provider: row.provider,
+      workspacePath: row.workspace_path,
+      browserProfilePath: join(dirname(row.workspace_path), "browser"),
+      providerSessionId: row.provider_session_id,
+      instructions: row.instructions_snapshot,
+      memory: readFileSync(join(this.dataDir, "agents", String(row.agent_id), "MEMORY.md"), "utf8"),
+      mcpServers: []
+    };
+    const nextContextId = this.inImmediateTransaction(() => {
+      const current = this.db.prepare(`SELECT execution_context_id FROM runs WHERE id = ? AND status = 'running'`).get(runId) as { execution_context_id: number | null } | undefined;
+      if (current?.execution_context_id !== row.execution_context_id) throw new SessionManagerError("session_busy");
+      const retired = this.db.prepare("UPDATE execution_contexts SET retired_at = ? WHERE id = ? AND retired_at IS NULL")
+        .run(new Date().toISOString(), row.execution_context_id);
+      if (retired.changes !== 1) throw new SessionManagerError("session_busy");
+      const contextId = insertedId(this.db.prepare(`INSERT INTO execution_contexts (session_id, provider, created_at) VALUES (?, ?, ?)`)
+        .run(row.session_id, row.provider, new Date().toISOString()));
+      this.db.prepare("UPDATE runs SET execution_context_id = ? WHERE id = ? AND status = 'running'").run(contextId, runId);
+      this.db.prepare("UPDATE sessions SET provider_session_id = NULL, updated_at = ? WHERE id = ?")
+        .run(new Date().toISOString(), row.session_id);
+      return contextId;
+    });
+    try {
+      await this.runtime.reset(resetInput);
+      return nextContextId;
+    } catch (error) {
+      throw new SessionManagerError("runtime_reset_failed", { cause: error });
+    }
   }
 
   saveExecutionContextProviderSessionId(contextId: number, providerSessionId: string | null): void {

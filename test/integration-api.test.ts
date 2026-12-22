@@ -1329,6 +1329,14 @@ describe("Integration endpoint API", () => {
       url: `/integration/v1/tasks/${firstTask.taskId}`,
       headers: endpointHeaders(endpoint.token)
     });
+    // Terminal public state is a Task snapshot. It must survive raw-event retention.
+    db.prepare("DELETE FROM events WHERE run_id = ?").run((queried.json() as { runId: number }).runId);
+    const terminalRepeated = await app.inject({
+      method: "POST",
+      url: `/integration/v1/endpoints/${endpoint.endpoint.slug}/tasks`,
+      headers: endpointHeaders(endpoint.token),
+      payload
+    });
 
     expect(first.statusCode).toBe(202);
     expect(repeated.statusCode).toBe(202);
@@ -1337,9 +1345,18 @@ describe("Integration endpoint API", () => {
     expect(queried.json()).toMatchObject({ taskId: firstTask.taskId, status: "succeeded" });
     expect(continued.statusCode).toBe(202);
     expect(continued.json()).toMatchObject({ sessionId: firstTask.sessionId });
-    for (const response of [first, repeated, queried, continued]) {
+    for (const response of [first, continued]) {
       expect(Object.keys(response.json() as Record<string, unknown>).sort()).toEqual(queuedTaskResponseKeys);
     }
+    for (const response of [queried, terminalRepeated]) {
+      expect(response.json()).toMatchObject({ stopReason: "completed", usage: { durationMs: expect.any(Number) } });
+    }
+    db.prepare("UPDATE integration_tasks SET usage_json = ? WHERE id = ?").run(JSON.stringify({ privateCounter: 42 }), firstTask.taskId);
+    const invalidUsage = await app.inject({
+      method: "GET", url: `/integration/v1/tasks/${firstTask.taskId}`, headers: endpointHeaders(endpoint.token)
+    });
+    expect(invalidUsage.statusCode).toBe(200);
+    expect(invalidUsage.json()).not.toHaveProperty("usage");
     expect(firstTask).toEqual({
       taskId: firstTask.taskId,
       requestId: "request-1",
