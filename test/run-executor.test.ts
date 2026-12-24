@@ -504,6 +504,106 @@ describe("RunExecutor", () => {
     }
   });
 
+  it("Run 硬超时后回填取消阶段排出的 usage 事件或已采集的请求账本用量", async () => {
+    vi.useFakeTimers();
+    try {
+      let emitOnCancel: ((value: IteratorResult<RuntimeEvent>) => void) | undefined;
+      let closed = false;
+      const runtime = createFakeRuntime();
+      runtime.releaseSession = vi.fn(async () => undefined);
+      runtime.startTurn = (): RuntimeTurn => ({
+        events: {
+          [Symbol.asyncIterator]() {
+            return {
+              next: () => closed
+                ? Promise.resolve({ done: true as const, value: undefined })
+                : new Promise<IteratorResult<RuntimeEvent>>((resolve) => { emitOnCancel = resolve; })
+            };
+          }
+        },
+        result: new Promise<RuntimeTurnResult>(() => undefined),
+        cancel: async () => {
+          emitOnCancel?.({
+            done: false,
+            value: {
+              type: "usage",
+              usage: { inputTokens: 120_000, cachedReadTokens: 100_000, outputTokens: 3_000, totalTokens: 123_000 }
+            }
+          });
+          emitOnCancel = undefined;
+        },
+        closeEvents: async () => { closed = true; }
+      });
+      const setupResult = setup(runtime, undefined, undefined, undefined, undefined, 60_000);
+
+      const execution = setupResult.executor.execute(setupResult.run.id);
+      await vi.advanceTimersByTimeAsync(60_000 + BEST_EFFORT_TIMEOUT_MS * 3);
+      const finished = await execution;
+
+      expect(finished).toMatchObject({
+        status: "failed",
+        error: "run_timed_out",
+        usage: expect.objectContaining({ inputTokens: 120_000, cachedReadTokens: 100_000, outputTokens: 3_000, totalTokens: 123_000 })
+      });
+      setupResult.db.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Run 硬超时且子进程未返回最终 usage 时从已采集的 model_request 账本回填 Token", async () => {
+    vi.useFakeTimers();
+    try {
+      const runtime = createFakeRuntime();
+      runtime.releaseSession = vi.fn(async () => undefined);
+      let observedRunId = 0;
+      let collector: InstanceType<typeof import("../src/agent-usage/host-collector.js").HostUsageCollector> | undefined;
+      runtime.startTurn = (input): RuntimeTurn => {
+        observedRunId = input.requestId;
+        const binding = collector!.binding(TEST_SESSION_ID);
+        const epoch = collector!.epoch(TEST_SESSION_ID);
+        collector!.store.observe(binding, {
+          eventId: "req-1", sourceId: "http_capture", sourceVersion: "1", sourcePriority: 10,
+          scope: "model_request", semantics: "delta", coverageId: "req-1", invocationId: "openai:req-1",
+          executionId: String(observedRunId), providerEpochId: epoch, occurredAt: new Date().toISOString(),
+          finality: "final", revision: 1, measurement: "reported", normalizationProfile: "openai-chat-v1",
+          runtimeKind: "hermes",
+          metrics: {
+            inputTotalTokens: 200_000, inputUncachedTokens: 20_000, cacheReadTokens: 180_000, cacheWriteTokens: 0,
+            outputTotalTokens: 5_000, reasoningOutputTokens: 1_000, totalTokens: 205_000
+          }
+        });
+        return {
+          events: {
+            [Symbol.asyncIterator]() {
+              return { next: () => new Promise<IteratorResult<RuntimeEvent>>(() => undefined) };
+            }
+          },
+          result: new Promise<RuntimeTurnResult>(() => undefined),
+          cancel: async () => undefined,
+          closeEvents: async () => undefined
+        };
+      };
+      const setupResult = setup(runtime, undefined, undefined, undefined, undefined, 60_000);
+      collector = setupResult.usageCollector;
+
+      const execution = setupResult.executor.execute(setupResult.run.id);
+      await vi.advanceTimersByTimeAsync(60_000 + BEST_EFFORT_TIMEOUT_MS * 3);
+      const finished = await execution;
+
+      expect(finished).toMatchObject({
+        status: "failed",
+        error: "run_timed_out",
+        usage: expect.objectContaining({
+          inputTokens: 200_000, cachedReadTokens: 180_000, outputTokens: 5_000, thoughtTokens: 1_000, totalTokens: 205_000
+        })
+      });
+      setupResult.db.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("Run 硬超时覆盖 Workspace 和 MCP 等 Turn 前准备阶段", async () => {
     vi.useFakeTimers();
     const preparation = deferred<void>();

@@ -7,6 +7,8 @@ import type { McpUsageObserver } from "./mcp-observer.js";
 import type { TokenUsage } from "../domain.js";
 import type { UsageBinding, UsageFilter, UsageMetrics, UsageObservation } from "./core/types.js";
 import { UsageStore } from "./storage/usage-store.js";
+import { isAccountable, reconcileSources, sumUsage } from "./core/usage.js";
+import type { UsageRecord } from "./core/types.js";
 import { UsageSourceCoordinator, type UsageSourceAdapter } from "./source-coordinator.js";
 import { AttributionStore } from "./storage/attribution-store.js";
 import { RuntimeCapabilityCollector } from "./runtime-capabilities.js";
@@ -127,6 +129,26 @@ export class HostUsageCollector {
       ...observation,
       executionId: String(runId), providerEpochId: epoch, runtimeKind: run.provider
     });
+  }
+
+  /** Sums already-captured per-request usage for a Run whose turn terminated before reporting final tokens. */
+  capturedRunUsage(sessionId: number, runId: number): Partial<TokenUsage> | undefined {
+    const rows = this.db.prepare(`SELECT payload_json FROM agent_usage_ledger
+      WHERE namespace = ? AND session_id = ? AND scope = 'model_request'
+        AND json_extract(payload_json, '$.executionId') = ?`)
+      .all(this.namespace, String(sessionId), String(runId)) as Array<{ payload_json: string }>;
+    if (rows.length === 0) return undefined;
+    const accountable = rows.map((row) => JSON.parse(row.payload_json) as UsageRecord).filter(isAccountable);
+    if (accountable.length === 0) return undefined;
+    const totals = sumUsage(reconcileSources(accountable).records);
+    const fallback: Partial<TokenUsage> = {};
+    if (totals.inputTotalTokens !== null) fallback.inputTokens = totals.inputTotalTokens;
+    if (totals.outputTotalTokens !== null) fallback.outputTokens = totals.outputTotalTokens;
+    if (totals.cacheReadTokens !== null) fallback.cachedReadTokens = totals.cacheReadTokens;
+    if (totals.cacheWriteTokens !== null) fallback.cachedWriteTokens = totals.cacheWriteTokens;
+    if (totals.reasoningOutputTokens !== null) fallback.thoughtTokens = totals.reasoningOutputTokens;
+    if (totals.totalTokens !== null) fallback.totalTokens = totals.totalTokens;
+    return Object.keys(fallback).length > 0 ? fallback : undefined;
   }
 
   importLegacy(sessionId?: number): void {
