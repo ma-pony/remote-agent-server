@@ -859,7 +859,7 @@ Supported subscription events:
 On `task.succeeded`, `task.failed`, and `task.cancelled`, the `task` object also contains:
 
 - `stopReason`: why the Run ended. `completed`, `invalid_structured_output` (an `outputSchema` was declared but the final reply failed validation; the Task still ends `succeeded`), `cancelled`, `timeout`, `max_steps`, `mcp_error` (MCP preflight failed), `agent_disabled`, `server_restarted`, `upstream_*` (upstream gateway errors), or `runtime_error` (other runtime errors).
-- `usage` may include `inputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`, `outputTokens`, `totalTokens`, `toolCalls`, `durationMs` and `model`.
+- `usage` may include `inputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`, `outputTokens`, `totalTokens`, `toolCalls`, `durationMs`, `model` and optional `completeness` (`"partial"` when timeout/interruption backfill only reflects an observed lower bound of captured requests).
 
 When an `outputSchema` was declared and validation passed, `task.succeeded` also carries a top-level `result.structuredOutput`.
 

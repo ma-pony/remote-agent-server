@@ -975,6 +975,10 @@ describe("WebhookDispatcher", () => {
       harness.db.prepare("UPDATE integration_tasks SET usage_json = ? WHERE id = ?").run(invalid, task.id);
       expect(repairedTask()).not.toHaveProperty("usage");
     }
+    removeTerminal();
+    harness.db.prepare("UPDATE integration_tasks SET usage_json = ? WHERE id = ?")
+      .run(JSON.stringify({ inputTokens: 100, outputTokens: 5, totalTokens: 105, completeness: "partial" }), task.id);
+    expect(repairedTask().usage).toEqual({ inputTokens: 100, outputTokens: 5, totalTokens: 105, completeness: "partial" });
     harness.db.close();
   });
 

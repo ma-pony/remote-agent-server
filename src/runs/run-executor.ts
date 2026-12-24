@@ -139,8 +139,10 @@ export class RunExecutor {
     let liveNextEvent: Promise<TurnRace> | undefined;
     let publicNoticeCode: "mcp_preflight_failed" | "run_timed_out" | "run_max_steps_exceeded" | UpstreamGatewayNoticeCode | undefined;
     let usage: Partial<TokenUsage> = {};
+    let usageClosed = false;
     let finalUsage: RuntimeTurnResult["finalUsage"];
     const recordUsage = (tokens: Partial<TokenUsage>, observation?: RunUsageObservation): void => {
+      if (usageClosed) return;
       usage = { ...usage, ...tokens };
       try {
         this.usageCollector.recordRunUsage(run.id, usage, observation);
@@ -159,11 +161,12 @@ export class RunExecutor {
       if (usage.totalTokens === undefined && usage.inputTokens === undefined && usage.outputTokens === undefined) {
         try {
           const captured = this.usageCollector.capturedRunUsage?.(run.sessionId, run.id);
-          if (captured !== undefined) usage = { ...usage, ...captured };
+          if (captured !== undefined) usage = { ...usage, ...captured.tokens };
         } catch {
           console.error(`usage_fallback_read_failed runId=${run.id}`);
         }
       }
+      usageClosed = true;
     };
     let messageBatch: { stream: "output" | "thought"; text: string; bytes: number } | undefined;
     let messageFlushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -608,6 +611,7 @@ export class RunExecutor {
     onUsage?: (tokens: Partial<TokenUsage>, observation?: RunUsageObservation) => void
   ): Promise<void> {
     if (turn === undefined) return;
+    let cleanupActive = true;
     let closeStarted = false;
     const closeStream = (): Promise<void> => {
       closeStarted = true;
@@ -616,23 +620,28 @@ export class RunExecutor {
     await settleBestEffort(async () => {
       try {
         await turn.cancel();
-        if (iterator !== undefined && pendingEvent !== undefined && onUsage !== undefined) {
+        if (cleanupActive && iterator !== undefined && pendingEvent !== undefined && onUsage !== undefined) {
           let candidate: Promise<TurnRace> | undefined = pendingEvent;
           const pending = Symbol("pending");
-          for (let drained = 0; drained < 16 && candidate !== undefined; drained += 1) {
-            await Promise.resolve();
+          for (let drained = 0; drained < 256 && candidate !== undefined && cleanupActive; drained += 1) {
+            for (let tick = 0; tick < 8; tick += 1) await Promise.resolve();
+            if (!cleanupActive) break;
             const settled = await Promise.race([candidate, Promise.resolve(pending)]);
-            if (settled === pending || settled.source !== "event" || settled.iteration.done) break;
+            if (!cleanupActive || settled === pending || settled.source !== "event" || settled.iteration.done) break;
             if (settled.iteration.value.type === "usage") {
               onUsage(settled.iteration.value.usage, settled.iteration.value.observation);
             }
-            candidate = this.nextEvent(iterator);
+            candidate = iterator.next().then<TurnRace, TurnRace>(
+              (iteration) => ({ source: "event", iteration }),
+              (error: unknown) => ({ source: "event_error", error })
+            );
           }
         }
       } finally {
-        await closeStream();
+        if (cleanupActive) await closeStream();
       }
     });
+    cleanupActive = false;
     if (!closeStarted) void closeStream().catch(() => undefined);
     if (iterator !== undefined) await settleBestEffort(async () => iterator.return?.());
   }

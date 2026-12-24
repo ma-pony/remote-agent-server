@@ -4,10 +4,10 @@ import { ModelTokenizers } from "./core/tokenizers.js";
 import type Database from "better-sqlite3";
 import type { HostUsageCapture } from "./capture/host-capture.js";
 import type { McpUsageObserver } from "./mcp-observer.js";
-import type { TokenUsage } from "../domain.js";
+import type { Run, TokenUsage } from "../domain.js";
 import type { UsageBinding, UsageFilter, UsageMetrics, UsageObservation } from "./core/types.js";
 import { UsageStore } from "./storage/usage-store.js";
-import { isAccountable, reconcileSources, sumUsage } from "./core/usage.js";
+import { completeUsage, isAccountable, reconcileSources, sumUsage } from "./core/usage.js";
 import type { UsageRecord } from "./core/types.js";
 import { UsageSourceCoordinator, type UsageSourceAdapter } from "./source-coordinator.js";
 import { AttributionStore } from "./storage/attribution-store.js";
@@ -24,6 +24,110 @@ import { readUsageAnalysisEnabled } from "../settings/usage-analysis-settings-st
 
 export type RunUsageObservation = UsageObservation
   | Pick<UsageObservation, "sourceId" | "semantics" | "finality" | "normalizationProfile">;
+
+export type CapturedRunUsage = {
+  tokens: Partial<TokenUsage>;
+  completeness: "complete" | "partial";
+};
+
+const USAGE_NAMESPACE = "remote-agent-server";
+
+const hasSqliteTable = (db: Database.Database, tableName: string): boolean =>
+  db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName) !== undefined;
+
+export const inspectCapturedRunUsage = (
+  db: Database.Database,
+  namespace: string,
+  sessionId: number,
+  runId: number
+): CapturedRunUsage | undefined => {
+  if (!hasSqliteTable(db, "agent_usage_ledger")) return undefined;
+  const rows = db.prepare(`SELECT payload_json FROM agent_usage_ledger
+    WHERE namespace = ? AND session_id = ? AND scope = 'model_request'
+      AND json_extract(payload_json, '$.executionId') = ?`)
+    .all(namespace, String(sessionId), String(runId)) as Array<{ payload_json: string }>;
+  if (rows.length === 0) return undefined;
+  const parsed = rows.map((row) => JSON.parse(row.payload_json) as UsageRecord);
+  const accountable = parsed.filter(isAccountable);
+  if (accountable.length === 0) return undefined;
+  const reconciled = reconcileSources(accountable);
+  const totals = sumUsage(reconciled.records);
+  const tokens: Partial<TokenUsage> = {};
+  if (totals.inputTotalTokens !== null) tokens.inputTokens = totals.inputTotalTokens;
+  if (totals.outputTotalTokens !== null) tokens.outputTokens = totals.outputTotalTokens;
+  if (totals.cacheReadTokens !== null) tokens.cachedReadTokens = totals.cacheReadTokens;
+  if (totals.cacheWriteTokens !== null) tokens.cachedWriteTokens = totals.cacheWriteTokens;
+  if (totals.reasoningOutputTokens !== null) tokens.thoughtTokens = totals.reasoningOutputTokens;
+  if (totals.totalTokens !== null) tokens.totalTokens = totals.totalTokens;
+  if (Object.keys(tokens).length === 0) return undefined;
+
+  let complete = false;
+  if (
+    tokens.totalTokens !== undefined
+    && accountable.length === parsed.length
+    && reconciled.conflicts === 0
+    && hasSqliteTable(db, "agent_usage_captures")
+  ) {
+    const stats = db.prepare(`
+      SELECT
+        COUNT(*) AS total,
+        SUM(CASE WHEN status = 'observed' AND error_code IS NULL THEN 1 ELSE 0 END) AS observed
+      FROM agent_usage_captures
+      WHERE namespace = ? AND session_id = ? AND execution_id = ?
+    `).get(namespace, String(sessionId), String(runId)) as { total: number; observed: number | null };
+    complete = stats.total > 0
+      && stats.observed === stats.total
+      && reconciled.records.length === stats.total
+      && reconciled.records.every((row) =>
+        row.sourceId === "http_capture"
+        && completeUsage(row)
+        && row.finality === "final"
+        && (row.issues?.length ?? 0) === 0
+      );
+  }
+  return { tokens, completeness: complete ? "complete" : "partial" };
+};
+
+export const resolveRunUsageCompleteness = (
+  db: Database.Database,
+  run: Pick<Run, "id" | "sessionId" | "status" | "usage">
+): "complete" | "partial" | undefined => {
+  const usage = run.usage;
+  if (usage === null) return undefined;
+  const hasTokens = [
+    usage.inputTokens,
+    usage.outputTokens,
+    usage.cachedReadTokens,
+    usage.cachedWriteTokens,
+    usage.thoughtTokens,
+    usage.totalTokens
+  ].some((value) => typeof value === "number");
+  if (!hasTokens) return undefined;
+  if (!hasSqliteTable(db, "agent_usage_ledger")) return "complete";
+
+  const turnRow = db.prepare(`
+    SELECT json_extract(payload_json, '$.finality') AS finality
+    FROM agent_usage_ledger
+    WHERE namespace = ? AND session_id = ? AND scope = 'turn' AND coverage_id = ?
+    ORDER BY revision DESC
+    LIMIT 1
+  `).get(USAGE_NAMESPACE, String(run.sessionId), `run:${run.id}`) as { finality: string | null } | undefined;
+
+  if (turnRow !== undefined) {
+    if (run.status === "succeeded" || turnRow.finality === "final" || !hasSqliteTable(db, "agent_usage_captures")) {
+      return "complete";
+    }
+    const incompleteCapture = db.prepare(`
+      SELECT 1 FROM agent_usage_captures
+      WHERE namespace = ? AND session_id = ? AND execution_id = ?
+        AND (status <> 'observed' OR error_code IS NOT NULL)
+      LIMIT 1
+    `).get(USAGE_NAMESPACE, String(run.sessionId), String(run.id));
+    return incompleteCapture === undefined ? "complete" : "partial";
+  }
+
+  return inspectCapturedRunUsage(db, USAGE_NAMESPACE, run.sessionId, run.id)?.completeness ?? "complete";
+};
 
 type CollectionFailure = { sessionId: string; status: string; errorCode: string | null; retryable: boolean };
 
@@ -132,23 +236,8 @@ export class HostUsageCollector {
   }
 
   /** Sums already-captured per-request usage for a Run whose turn terminated before reporting final tokens. */
-  capturedRunUsage(sessionId: number, runId: number): Partial<TokenUsage> | undefined {
-    const rows = this.db.prepare(`SELECT payload_json FROM agent_usage_ledger
-      WHERE namespace = ? AND session_id = ? AND scope = 'model_request'
-        AND json_extract(payload_json, '$.executionId') = ?`)
-      .all(this.namespace, String(sessionId), String(runId)) as Array<{ payload_json: string }>;
-    if (rows.length === 0) return undefined;
-    const accountable = rows.map((row) => JSON.parse(row.payload_json) as UsageRecord).filter(isAccountable);
-    if (accountable.length === 0) return undefined;
-    const totals = sumUsage(reconcileSources(accountable).records);
-    const fallback: Partial<TokenUsage> = {};
-    if (totals.inputTotalTokens !== null) fallback.inputTokens = totals.inputTotalTokens;
-    if (totals.outputTotalTokens !== null) fallback.outputTokens = totals.outputTotalTokens;
-    if (totals.cacheReadTokens !== null) fallback.cachedReadTokens = totals.cacheReadTokens;
-    if (totals.cacheWriteTokens !== null) fallback.cachedWriteTokens = totals.cacheWriteTokens;
-    if (totals.reasoningOutputTokens !== null) fallback.thoughtTokens = totals.reasoningOutputTokens;
-    if (totals.totalTokens !== null) fallback.totalTokens = totals.totalTokens;
-    return Object.keys(fallback).length > 0 ? fallback : undefined;
+  capturedRunUsage(sessionId: number, runId: number): CapturedRunUsage | undefined {
+    return inspectCapturedRunUsage(this.db, this.namespace, sessionId, runId);
   }
 
   importLegacy(sessionId?: number): void {
