@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
 
 import type { Event, Run } from "../domain.js";
+import { resolveRunUsageCompleteness } from "../agent-usage/host-collector.js";
 import type { RunEventProjection } from "../events/event-store.js";
 import type { RunStateProjection } from "../runs/run-repository.js";
 import type { IntegrationStore } from "./integration-store.js";
@@ -195,6 +196,9 @@ export class IntegrationProjection implements RunStateProjection, RunEventProjec
     if (typeof run.usage?.thoughtTokens === "number") summary.thoughtTokens = run.usage.thoughtTokens;
     if (typeof run.usage?.outputTokens === "number") summary.outputTokens = run.usage.outputTokens;
     if (typeof run.usage?.totalTokens === "number") summary.totalTokens = run.usage.totalTokens;
+    if (resolveRunUsageCompleteness(this.dependencies.db, run) === "partial") {
+      summary.completeness = "partial";
+    }
     if (typeof run.resolvedModel === "string" && run.resolvedModel.trim() !== "") summary.model = run.resolvedModel;
     if (run.startedAt !== null && run.finishedAt !== null) {
       const durationMs = Date.parse(run.finishedAt) - Date.parse(run.startedAt);

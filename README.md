@@ -867,7 +867,7 @@ const valid = actual.length === expected.length
 `task.succeeded`、`task.failed`、`task.cancelled` 的 `task` 对象额外包含：
 
 - `stopReason`：结束原因。`completed`（正常完成）、`invalid_structured_output`（声明了 `outputSchema` 但最终回复未通过校验，Task 仍为 `succeeded`）、`cancelled`、`timeout`、`max_steps`、`mcp_error`（MCP 预检失败）、`agent_disabled`、`server_restarted`、`upstream_*`（上游网关错误）、`runtime_error`（其他运行错误）。
-- `usage` 可包含 `inputTokens`、`cachedReadTokens`、`cachedWriteTokens`、`thoughtTokens`、`outputTokens`、`totalTokens`、`toolCalls`、`durationMs` 和 `model`。
+- `usage` 可包含 `inputTokens`、`cachedReadTokens`、`cachedWriteTokens`、`thoughtTokens`、`outputTokens`、`totalTokens`、`toolCalls`、`durationMs`、`model` 和可选的 `completeness`（当超时或中断回填仅覆盖部分请求账本下限时为 `"partial"`）。
 
 声明了 `outputSchema` 且校验通过时，`task.succeeded` 额外携带顶层 `result.structuredOutput`。
 

@@ -136,10 +136,13 @@ export class RunExecutor {
     const analysis = this.usageCollector.runAnalysisEnabled(run.id);
     let liveTurn: RuntimeTurn | undefined;
     let liveIterator: AsyncIterator<RuntimeEvent> | undefined;
+    let liveNextEvent: Promise<TurnRace> | undefined;
     let publicNoticeCode: "mcp_preflight_failed" | "run_timed_out" | "run_max_steps_exceeded" | UpstreamGatewayNoticeCode | undefined;
     let usage: Partial<TokenUsage> = {};
+    let usageClosed = false;
     let finalUsage: RuntimeTurnResult["finalUsage"];
     const recordUsage = (tokens: Partial<TokenUsage>, observation?: RunUsageObservation): void => {
+      if (usageClosed) return;
       usage = { ...usage, ...tokens };
       try {
         this.usageCollector.recordRunUsage(run.id, usage, observation);
@@ -149,11 +152,21 @@ export class RunExecutor {
       }
     };
     const applyFinalUsage = (): void => {
-      if (!finalUsage) return;
-      recordUsage(finalUsage.tokens, {
-        sourceId: "runtime", semantics: "snapshot", finality: "final", normalizationProfile: finalUsage.normalizationProfile
-      });
-      finalUsage = undefined;
+      if (finalUsage) {
+        recordUsage(finalUsage.tokens, {
+          sourceId: "runtime", semantics: "snapshot", finality: "final", normalizationProfile: finalUsage.normalizationProfile
+        });
+        finalUsage = undefined;
+      }
+      if (usage.totalTokens === undefined && usage.inputTokens === undefined && usage.outputTokens === undefined) {
+        try {
+          const captured = this.usageCollector.capturedRunUsage?.(run.sessionId, run.id);
+          if (captured !== undefined) usage = { ...usage, ...captured.tokens };
+        } catch {
+          console.error(`usage_fallback_read_failed runId=${run.id}`);
+        }
+      }
+      usageClosed = true;
     };
     let messageBatch: { stream: "output" | "thought"; text: string; bytes: number } | undefined;
     let messageFlushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -372,6 +385,7 @@ export class RunExecutor {
       const seenToolCalls = new Set<string>();
       let anonymousToolStepCounter = 0;
       let nextEvent = this.nextEvent(iterator);
+      liveNextEvent = nextEvent;
       let result: RuntimeTurnResult | undefined;
 
       while (result === undefined) {
@@ -399,6 +413,7 @@ export class RunExecutor {
           }
           liveTurn = undefined;
           liveIterator = undefined;
+          liveNextEvent = undefined;
           break;
         }
         if (outcome.source === "result_error") {
@@ -421,6 +436,7 @@ export class RunExecutor {
           else throw new Error("Unexpected turn outcome");
           liveTurn = undefined;
           liveIterator = undefined;
+          liveNextEvent = undefined;
           break;
         }
 
@@ -429,12 +445,14 @@ export class RunExecutor {
           if (runtimeEvent.stream === "output") output += runtimeEvent.text;
           await bufferMessage(runtimeEvent);
           nextEvent = this.nextEvent(iterator);
+          liveNextEvent = nextEvent;
           continue;
         }
         await flushMessageBatch();
         if (runtimeEvent.type === "usage") {
           recordUsage(runtimeEvent.usage, runtimeEvent.observation);
           nextEvent = this.nextEvent(iterator);
+          liveNextEvent = nextEvent;
           continue;
         }
         const event = persistedEvent(runtimeEvent);
@@ -465,13 +483,14 @@ export class RunExecutor {
           }
         }
         nextEvent = this.nextEvent(iterator);
+        liveNextEvent = nextEvent;
       }
 
       applyFinalUsage();
       return this.finishFromCanonicalResult(run.id, output, result, usage);
     } catch (error) {
       clearMessageFlushTimer();
-      await this.cleanupFailedTurn(liveTurn, liveIterator);
+      await this.cleanupFailedTurn(liveTurn, liveIterator, liveNextEvent, recordUsage);
       if ((error instanceof RunTimedOutError || error instanceof RunMaxStepsExceededError) && run.executionContextId !== null) {
         await this.releaseSessionBestEffort(run.sessionId);
       }
@@ -587,13 +606,43 @@ export class RunExecutor {
 
   private async cleanupFailedTurn(
     turn: RuntimeTurn | undefined,
-    iterator: AsyncIterator<RuntimeEvent> | undefined
+    iterator: AsyncIterator<RuntimeEvent> | undefined,
+    pendingEvent?: Promise<TurnRace>,
+    onUsage?: (tokens: Partial<TokenUsage>, observation?: RunUsageObservation) => void
   ): Promise<void> {
     if (turn === undefined) return;
-    await Promise.all([
-      settleBestEffort(() => turn.cancel()),
-      settleBestEffort(() => turn.closeEvents())
-    ]);
+    let cleanupActive = true;
+    let closeStarted = false;
+    const closeStream = (): Promise<void> => {
+      closeStarted = true;
+      return Promise.resolve().then(() => turn.closeEvents());
+    };
+    await settleBestEffort(async () => {
+      try {
+        await turn.cancel();
+        if (cleanupActive && iterator !== undefined && pendingEvent !== undefined && onUsage !== undefined) {
+          let candidate: Promise<TurnRace> | undefined = pendingEvent;
+          const pending = Symbol("pending");
+          for (let drained = 0; drained < 256 && candidate !== undefined && cleanupActive; drained += 1) {
+            for (let tick = 0; tick < 8; tick += 1) await Promise.resolve();
+            if (!cleanupActive) break;
+            const settled = await Promise.race([candidate, Promise.resolve(pending)]);
+            if (!cleanupActive || settled === pending || settled.source !== "event" || settled.iteration.done) break;
+            if (settled.iteration.value.type === "usage") {
+              onUsage(settled.iteration.value.usage, settled.iteration.value.observation);
+            }
+            candidate = iterator.next().then<TurnRace, TurnRace>(
+              (iteration) => ({ source: "event", iteration }),
+              (error: unknown) => ({ source: "event_error", error })
+            );
+          }
+        }
+      } finally {
+        if (cleanupActive) await closeStream();
+      }
+    });
+    cleanupActive = false;
+    if (!closeStarted) void closeStream().catch(() => undefined);
     if (iterator !== undefined) await settleBestEffort(async () => iterator.return?.());
   }
 

@@ -55,6 +55,7 @@ export const validTaskUsage = (value: unknown): value is Record<string, number |
   return Object.keys(usage).every((key) =>
     (numericKeys.includes(key) && typeof usage[key] === "number" && Number.isFinite(usage[key]))
     || (key === "model" && nonEmptyString(usage[key]))
+    || (key === "completeness" && (usage[key] === "complete" || usage[key] === "partial"))
   );
 };
 
