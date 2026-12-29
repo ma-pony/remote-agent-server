@@ -1388,6 +1388,28 @@ describe("RunExecutor", () => {
     }
   });
 
+  it.each([true, false])("samples reported context at tool starts only (analysis=%s)", async (enabled) => {
+    const h = setup(createFakeRuntime({ events: [
+      { type: "tool", content: { tag: "tool_call", toolCallId: "a" } },
+      { type: "usage", usage: { contextUsedTokens: 400 } },
+      { type: "tool", content: { tag: "tool_call_update", toolCallId: "a", status: "completed" } },
+      { type: "tool", isApproval: true, content: { tag: "tool_call", toolCallId: "guardian_assessment:r" } },
+      { type: "tool", content: { tag: "tool_call", toolCallId: "b" } },
+      { type: "usage", usage: { contextUsedTokens: 80 } },
+      { type: "usage", usage: { outputTokens: 20 } },
+      { type: "tool", content: { tag: "tool_call", toolCallId: "c" } }
+    ] }));
+    try {
+      new UsageAnalysisSettingsStore(h.db).update({ enabled });
+      expect(await h.executor.execute(h.run.id)).toMatchObject({ status: "succeeded", usage: { contextUsedTokens: 80 } });
+      const snapshots = h.eventStore.list(h.run.id, 0).filter(event => event.type === "tool")
+        .map(event => JSON.parse(event.contentJson).contextSnapshot);
+      expect(snapshots).toEqual(enabled
+        ? [undefined, undefined, undefined, { usedTokens: 400, peakTokens: 400 }, { usedTokens: 80, peakTokens: 400 }]
+        : [undefined, undefined, undefined, undefined, undefined]);
+    } finally { h.db.close(); }
+  });
+
   it("合并多次部分用量更新并只在 Run 终态保存最终快照", async () => {
     const setupResult = setup(createFakeRuntime({
       events: [

@@ -139,6 +139,7 @@ export class RunExecutor {
     let liveNextEvent: Promise<TurnRace> | undefined;
     let publicNoticeCode: "mcp_preflight_failed" | "run_timed_out" | "run_max_steps_exceeded" | UpstreamGatewayNoticeCode | undefined;
     let usage: Partial<TokenUsage> = {};
+    let contextSnapshot: { usedTokens: number; peakTokens: number } | undefined;
     let usageClosed = false;
     let finalUsage: RuntimeTurnResult["finalUsage"];
     const recordUsage = (tokens: Partial<TokenUsage>, observation?: RunUsageObservation): void => {
@@ -451,11 +452,19 @@ export class RunExecutor {
         await flushMessageBatch();
         if (runtimeEvent.type === "usage") {
           recordUsage(runtimeEvent.usage, runtimeEvent.observation);
+          const used = runtimeEvent.usage.contextUsedTokens;
+          if (analysis && typeof used === "number" && Number.isSafeInteger(used) && used >= 0) {
+            contextSnapshot = { usedTokens: used, peakTokens: Math.max(used, contextSnapshot?.peakTokens ?? 0) };
+          }
           nextEvent = this.nextEvent(iterator);
           liveNextEvent = nextEvent;
           continue;
         }
-        const event = persistedEvent(runtimeEvent);
+        // Only enrich the internal event copy, never the capability tokenizer input.
+        const event = persistedEvent(runtimeEvent.type === "tool" && contextSnapshot
+          && runtimeEvent.content.tag !== "tool_call_update" && !runtimeEvent.isApproval
+          ? { ...runtimeEvent, content: { ...runtimeEvent.content, contextSnapshot } }
+          : runtimeEvent);
         this.eventStore.append(run.id, event.type, event.content);
         if (runtimeEvent.type === "tool") {
           if (analysis) {

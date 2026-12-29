@@ -401,6 +401,8 @@ Codex 启动前会校验并信任服务自己的 RTK Hook；Claude Code 和 Herm
 
 ### 用量分析
 
+启用用量分析后，从 Provider 首次上报上下文占用量起，内部工具调用开始事件会附带 `contextSnapshot`。`usedTokens` 和 `peakTokens` 分别表示本次 Run 截至当时最近一次和最高的上报值，不能用来计算单次工具费用。更新事件和审批事件不附带快照。
+
 从侧栏、Agent 或 Session 页面进入 **用量分析**，按智能体、会话、日期和 Runtime 筛选，查找占用较多的工具、技能和内容。
 
 用量分析默认关闭，可在 **系统设置 → 用量分析** 开启（`PUT /api/system-settings/usage-analysis`，`{"enabled":true}`）；从旧版本升级后同样处于关闭状态。关闭期间启动的 Run 不再记录或分析提示词、回复、工具、Skill、MCP、上下文估算，也不采集执行器原生日志、HTTP 模型请求或手动来源；HTTP 采集转发仍正常转发模型请求。Provider 上报的 token、用量看板和已有分析数据保留，保留期清理照常执行。开关在 Run 开始时冻结，正在运行的 Run 保持原设置。重新开启后，关闭期间启动的 Run 不会补算内容和工具估算；仍保留的原生日志会从上次进度继续采集。
